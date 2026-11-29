@@ -348,9 +348,25 @@ fn get(
    let mut buf = vec![0u8; 64 << 10];
    let mut total = 0usize;
    loop {
-      if Instant::now() > deadline {
+      let remaining = deadline.saturating_duration_since(Instant::now());
+      if remaining.is_zero() {
          misstep::bail!("{url} took over {} s", limit.as_secs());
       }
+      // WinHTTP applies receive timeouts per blocking operation. Refresh it
+      // before every read so a late read cannot consume the original limit
+      // again and run past the request's overall deadline.
+      check(
+         unsafe {
+            WinHttpSetTimeouts(
+               session.0,
+               ms(limit),
+               ms(limit),
+               ms(limit),
+               ms(remaining.min(STALL)),
+            )
+         },
+         "WinHttpSetTimeouts",
+      )?;
       let mut read = 0u32;
       // SAFETY: `buf` holds the `len` bytes asked for.
       check(
@@ -364,6 +380,11 @@ fn get(
          },
          "WinHttpReadData",
       )?;
+      // A completed synchronous call may have crossed the deadline,
+      // including the EOF read. Never report success after the budget expired.
+      if Instant::now() >= deadline {
+         misstep::bail!("{url} took over {} s", limit.as_secs());
+      }
       if read == 0 {
          return Ok(());
       }
@@ -402,6 +423,44 @@ mod tests {
       let bare_v6 = Target::parse("https://[::1]/version.json").unwrap();
       assert_eq!((bare_v6.host, bare_v6.port), ("::1", 443));
       assert_eq!(bare_v6.path, "/version.json");
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn slow_response_cannot_outlive_the_overall_deadline() {
+      use std::{
+         io::{Read, Write},
+         net::TcpListener,
+         thread,
+         time::{Duration, Instant},
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let address = listener.local_addr().unwrap();
+      let server = thread::spawn(move || {
+         let (mut stream, _) = listener.accept().unwrap();
+         let mut request = [0u8; 1024];
+         let _ = stream.read(&mut request);
+         thread::sleep(Duration::from_millis(400));
+         let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n",
+         );
+      });
+
+      let started = Instant::now();
+      let result = super::get(
+         &format!("http://{address}/slow"),
+         Duration::from_millis(150),
+         1024,
+         |_| Ok(()),
+      );
+      assert!(result.is_err(), "slow response unexpectedly succeeded");
+      assert!(
+         started.elapsed() < Duration::from_secs(2),
+         "request exceeded its overall deadline: {:?}",
+         started.elapsed()
+      );
+      server.join().unwrap();
    }
 
    #[test]
