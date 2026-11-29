@@ -174,6 +174,22 @@ fn budget_ms(deadline: Instant, limit: Duration, url: &str) -> misstep::Result<u
    Ok(u32::try_from(left.min(STALL).as_millis().max(1000)).unwrap_or(u32::MAX))
 }
 
+fn set_timeouts(handle: &Handle, ms: i32) -> misstep::Result<()> {
+   // SAFETY: a live WinHTTP handle owned by `handle`.
+   check(
+      unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) },
+      "WinHttpSetTimeouts",
+   )
+}
+
+/// Half the remaining budget, at least one second. `WinHTTP` notices an expired
+/// response-header timeout only when more data arrives, and can then wait a
+/// whole receive timeout before reporting it, so the two timeouts have to
+/// share the budget instead of each taking all of it.
+fn header_budget_ms(deadline: Instant, limit: Duration, url: &str) -> misstep::Result<u32> {
+   Ok(budget_ms(deadline, limit, url)?.max(2000) / 2)
+}
+
 /// Points `handle`'s timeouts at what is left of the request's overall
 /// deadline.
 fn point_timeouts(
@@ -183,11 +199,7 @@ fn point_timeouts(
    url: &str,
 ) -> misstep::Result<()> {
    let ms = i32::try_from(budget_ms(deadline, limit, url)?).unwrap_or(i32::MAX);
-   // SAFETY: a live WinHTTP handle owned by `handle`.
-   check(
-      unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) },
-      "WinHttpSetTimeouts",
-   )
+   set_timeouts(handle, ms)
 }
 
 /// `url`'s body as text, within `limit` and [`TEXT_LIMIT`].
@@ -343,8 +355,10 @@ fn get(
    point_timeouts(&request, deadline, limit, url)?;
    // The receive timeout applies to each read, so a server that dribbles
    // header bytes within it can hold the header wait far past the deadline.
-   // This option bounds the whole wait.
-   let header_ms = budget_ms(deadline, limit, url)?;
+   // This option bounds the whole wait; both timeouts share the budget so
+   // its late notification cannot push the request over the deadline.
+   let header_ms = header_budget_ms(deadline, limit, url)?;
+   set_timeouts(&request, i32::try_from(header_ms).unwrap_or(i32::MAX))?;
    // SAFETY: a live request handle and a 4-byte DWORD.
    check(
       unsafe {
@@ -570,6 +584,59 @@ mod tests {
       assert!(
          elapsed < Duration::from_secs(5),
          "the header wait outlived the deadline: {elapsed:?}"
+      );
+      server.join().unwrap();
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn a_silent_header_cannot_outlive_the_overall_deadline() {
+      use std::{
+         io::{Read, Write},
+         net::TcpListener,
+         sync::mpsc,
+         thread,
+         time::{Duration, Instant},
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let address = listener.local_addr().unwrap();
+      let (headers_tx, headers_rx) = mpsc::channel();
+      let (release_tx, release_rx) = mpsc::channel();
+      let server = thread::spawn(move || {
+         let (mut stream, _) = listener.accept().unwrap();
+         let mut request = [0u8; 1024];
+         let _ = stream.read(&mut request);
+         // One partial header block, then silence. WinHTTP only notices the
+         // expired header timeout when another read times out.
+         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nX-Pad: x\r\n");
+         let _ = stream.flush();
+         let _ = headers_tx.send(());
+         let _ = release_rx.recv_timeout(Duration::from_secs(8));
+         let _ = stream.write_all(b"\r\nx");
+      });
+
+      let started = Instant::now();
+      let result = super::get(
+         &format!("http://{address}/silent"),
+         Duration::from_secs(2),
+         1024,
+         |_| Ok(()),
+      );
+      let elapsed = started.elapsed();
+      let _ = release_tx.send(());
+      let error = result.unwrap_err().to_string();
+      assert!(
+         headers_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+         "the server never sent partial headers"
+      );
+      assert!(
+         error.contains("WinHttpReceiveResponse") && error.contains("12002"),
+         "the request failed for a different reason: {error}"
+      );
+      assert!(
+         elapsed < Duration::from_secs(5),
+         "the silent header wait outlived the deadline: {elapsed:?}"
       );
       server.join().unwrap();
    }
