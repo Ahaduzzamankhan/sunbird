@@ -191,6 +191,17 @@ fn clock() -> String {
    String::new()
 }
 
+/// Every kept line, newest first.
+pub fn lines() -> Vec<Line> {
+   LINES
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .iter()
+      .rev()
+      .cloned()
+      .collect()
+}
+
 #[cfg(test)]
 mod tests {
    use super::{
@@ -229,10 +240,10 @@ mod tests {
    /// the lock skipped against one that always takes it.
    #[test]
    fn bench_scrub_without_secrets() {
+      const LINES: usize = 200_000;
       if std::env::var_os("SUNBIRD_BENCH").is_none() {
          return;
       }
-      const LINES: usize = 200_000;
       super::redact(std::iter::empty());
       let started = std::time::Instant::now();
       for _ in 0..LINES {
@@ -246,15 +257,4 @@ mod tests {
       let locked = started.elapsed();
       println!("scrub: {LINES} lines, no lock {skipped:?}, global lock {locked:?}");
    }
-}
-
-/// Every kept line, newest first.
-pub fn lines() -> Vec<Line> {
-   LINES
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .iter()
-      .rev()
-      .cloned()
-      .collect()
 }

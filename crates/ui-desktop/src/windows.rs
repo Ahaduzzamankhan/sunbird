@@ -920,29 +920,6 @@ fn quoted_command(path: &Path) -> Vec<u16> {
    command
 }
 
-#[cfg(test)]
-mod tests {
-   use std::path::Path;
-
-   use super::quoted_command;
-
-   /// The login entry's command line without its terminating NUL.
-   fn text(path: &str) -> String {
-      let units = quoted_command(Path::new(path));
-      assert_eq!(units.last(), Some(&0));
-      String::from_utf16(&units[..units.len() - 1]).unwrap()
-   }
-
-   #[test]
-   fn quotes_the_login_entry() {
-      assert_eq!(
-         text(r"C:\Users\a b\AppData\Local\Sunbird\sunbird.exe"),
-         r#""C:\Users\a b\AppData\Local\Sunbird\sunbird.exe""#
-      );
-      // A trailing backslash doubles, so it does not escape the closing quote.
-      assert_eq!(text("C:\\Sunbird\\"), "\"C:\\Sunbird\\\\\"");
-   }
-}
 
 /// `%LOCALAPPDATA%\Sunbird\sunbird.exe`, or the launcher that started this
 /// Discord when it is an installed `sunbird.exe`.
@@ -1062,5 +1039,29 @@ impl DesktopHost for Host {
 
    fn start_tray() {
       start_tray();
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use std::path::Path;
+
+   use super::quoted_command;
+
+   /// The login entry's command line without its terminating NUL.
+   fn text(path: &str) -> String {
+      let units = quoted_command(Path::new(path));
+      assert_eq!(units.last(), Some(&0));
+      String::from_utf16(&units[..units.len() - 1]).unwrap()
+   }
+
+   #[test]
+   fn quotes_the_login_entry() {
+      assert_eq!(
+         text(r"C:\Users\a b\AppData\Local\Sunbird\sunbird.exe"),
+         r#""C:\Users\a b\AppData\Local\Sunbird\sunbird.exe""#
+      );
+      // A trailing backslash doubles, so it does not escape the closing quote.
+      assert_eq!(text("C:\\Sunbird\\"), "\"C:\\Sunbird\\\\\"");
    }
 }
