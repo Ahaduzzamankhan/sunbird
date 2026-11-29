@@ -2,6 +2,7 @@
 //! A hidden `curl.exe` child is one of the dropper patterns Defender flags.
 
 use std::{
+   cell::UnsafeCell,
    ffi::c_void,
    fs::File,
    io::{
@@ -11,6 +12,11 @@ use std::{
    },
    path::Path,
    ptr,
+   slice,
+   sync::{
+      Condvar,
+      Mutex,
+   },
    time::{
       Duration,
       Instant,
@@ -21,11 +27,16 @@ use misstep::ResultExt as _;
 
 const ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const FLAG_SECURE: u32 = 0x0080_0000;
+const FLAG_ASYNC: u32 = 0x1000_0000;
 const QUERY_STATUS_CODE_NUMBER: u32 = 0x13 | 0x2000_0000;
 const OPTION_IPV6_FAST_FALLBACK: u32 = 140;
-const OPTION_RECEIVE_RESPONSE_TIMEOUT: u32 = 7;
-/// How long a read may wait on a silent connection.
-const STALL: Duration = Duration::from_secs(30);
+const CALLBACK_SEND_COMPLETE: u32 = 0x0040_0000;
+const CALLBACK_HEADERS_AVAILABLE: u32 = 0x0002_0000;
+const CALLBACK_READ_COMPLETE: u32 = 0x0008_0000;
+const CALLBACK_REQUEST_ERROR: u32 = 0x0020_0000;
+const CALLBACK_HANDLE_CLOSING: u32 = 0x0000_0800;
+const CALLBACK_ALL_NOTIFICATIONS: u32 = 0xffff_ffff;
+const READ_CHUNK: usize = 64 << 10;
 /// `version.json` is a few KiB; anything near this is not it.
 const TEXT_LIMIT: usize = 4 << 20;
 /// A loader is a couple of MB, and the launcher writes what it gets to disk.
@@ -83,7 +94,21 @@ unsafe extern "system" {
       index: *mut u32,
    ) -> i32;
    fn WinHttpReadData(request: *mut c_void, buffer: *mut c_void, len: u32, read: *mut u32) -> i32;
+   fn WinHttpSetStatusCallback(
+      session: *mut c_void,
+      callback: Option<StatusCallback>,
+      flags: u32,
+      reserved: usize,
+   ) -> usize;
 }
+
+#[repr(C)]
+struct AsyncResult {
+   result: usize,
+   error: u32,
+}
+
+type StatusCallback = unsafe extern "system" fn(*mut c_void, usize, u32, *mut c_void, u32);
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -162,50 +187,151 @@ fn wide(text: &str) -> Vec<u16> {
    text.encode_utf16().chain([0]).collect()
 }
 
-/// The budget left for one blocking call, in milliseconds. Floored at one
-/// second because a sub-second value does not time a blocking call out on the
-/// Windows runners here (a 150 ms budget let a read wait a full second), and
-/// zero would mean no timeout at all.
-fn budget_ms(deadline: Instant, limit: Duration, url: &str) -> misstep::Result<u32> {
-   let left = deadline.saturating_duration_since(Instant::now());
-   if left < Duration::from_millis(1) {
-      misstep::bail!("{url} took over {} s", limit.as_secs());
+struct CallbackState {
+   inner: Mutex<CallbackInner>,
+   done: Condvar,
+   buffer: UnsafeCell<[u8; READ_CHUNK]>,
+}
+
+struct CallbackInner {
+   completed: bool,
+   closing: bool,
+   error: Option<u32>,
+   read: usize,
+}
+
+// SAFETY: WinHTTP writes `buffer` before the callback publishes `completed`
+// under `inner`, and `get` reads it only after acquiring `inner`.
+unsafe impl Sync for CallbackState {}
+
+impl CallbackState {
+   fn new() -> Self {
+      Self {
+         inner: Mutex::new(CallbackInner {
+            completed: false,
+            closing: false,
+            error: None,
+            read: 0,
+         }),
+         done: Condvar::new(),
+         buffer: UnsafeCell::new([0; READ_CHUNK]),
+      }
    }
-   Ok(u32::try_from(left.min(STALL).as_millis().max(1000)).unwrap_or(u32::MAX))
-}
 
-fn set_timeouts(handle: &Handle, ms: i32) -> misstep::Result<()> {
-   // SAFETY: a live WinHTTP handle owned by `handle`.
-   check(
-      unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) },
-      "WinHttpSetTimeouts",
-   )
-}
-
-/// Half the remaining budget, at least one second. `WinHTTP` notices an expired
-/// response-header timeout only when more data arrives, and can then wait a
-/// whole receive timeout before reporting it, so the two timeouts have to
-/// share the budget instead of each taking all of it.
-fn header_budget_ms(deadline: Instant, limit: Duration, url: &str) -> misstep::Result<u32> {
-   let left = deadline.saturating_duration_since(Instant::now());
-   // Both timeouts need at least a second to fire on this platform. Refuse to
-   // start a header wait that cannot fit them inside the remaining budget.
-   if left < Duration::from_secs(2) {
-      misstep::bail!("{url} took over {} s", limit.as_secs());
+   fn wait(
+      &self,
+      deadline: Instant,
+      limit: Duration,
+      url: &str,
+      what: &str,
+   ) -> misstep::Result<()> {
+      let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+      while !inner.completed && !inner.closing {
+         let left = deadline.saturating_duration_since(Instant::now());
+         if left.is_zero() {
+            misstep::bail!("{url} took over {} s in {what}", limit.as_secs());
+         }
+         let (next, _) = self
+            .done
+            .wait_timeout(inner, left)
+            .unwrap_or_else(|err| err.into_inner());
+         inner = next;
+      }
+      if inner.closing && !inner.completed {
+         misstep::bail!("{url} closed during {what}");
+      }
+      inner.completed = false;
+      if let Some(code) = inner.error.take() {
+         misstep::bail!("{url}: {what} failed with WinHTTP error {code}");
+      }
+      Ok(())
    }
-   Ok(u32::try_from(left.as_millis()).unwrap_or(u32::MAX) / 2)
+
+   fn wait_closing(&self, timeout: Duration) -> bool {
+      let until = Instant::now() + timeout;
+      let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+      while !inner.closing {
+         let left = until.saturating_duration_since(Instant::now());
+         if left.is_zero() {
+            return false;
+         }
+         let (next, _) = self
+            .done
+            .wait_timeout(inner, left)
+            .unwrap_or_else(|err| err.into_inner());
+         inner = next;
+      }
+      true
+   }
 }
 
-/// Points `handle`'s timeouts at what is left of the request's overall
-/// deadline.
-fn point_timeouts(
-   handle: &Handle,
-   deadline: Instant,
-   limit: Duration,
-   url: &str,
-) -> misstep::Result<()> {
-   let ms = i32::try_from(budget_ms(deadline, limit, url)?).unwrap_or(i32::MAX);
-   set_timeouts(handle, ms)
+unsafe extern "system" fn on_status(
+   _handle: *mut c_void,
+   context: usize,
+   status: u32,
+   info: *mut c_void,
+   _len: u32,
+) {
+   if context == 0 {
+      return;
+   }
+   // SAFETY: the context is the live `CallbackState` passed to
+   // `WinHttpSendRequest`, kept alive until HANDLE_CLOSING is observed.
+   let state = unsafe { &*(context as *const CallbackState) };
+   match status {
+      CALLBACK_SEND_COMPLETE | CALLBACK_HEADERS_AVAILABLE | CALLBACK_READ_COMPLETE => {
+         let mut inner = state.inner.lock().unwrap_or_else(|err| err.into_inner());
+         if status == CALLBACK_READ_COMPLETE {
+            // SAFETY: READ_COMPLETE supplies an `AsyncResult` in `info`.
+            let result = unsafe { &*info.cast::<AsyncResult>() };
+            inner.read = result.result;
+            if result.error != 0 {
+               inner.error = Some(result.error);
+            }
+         }
+         inner.completed = true;
+         drop(inner);
+         state.done.notify_all();
+      },
+      CALLBACK_REQUEST_ERROR => {
+         // SAFETY: REQUEST_ERROR supplies an `AsyncResult` in `info`.
+         let result = unsafe { &*info.cast::<AsyncResult>() };
+         let mut inner = state.inner.lock().unwrap_or_else(|err| err.into_inner());
+         inner.error = Some(result.error);
+         inner.completed = true;
+         drop(inner);
+         state.done.notify_all();
+      },
+      CALLBACK_HANDLE_CLOSING => {
+         let mut inner = state.inner.lock().unwrap_or_else(|err| err.into_inner());
+         inner.closing = true;
+         drop(inner);
+         state.done.notify_all();
+      },
+      _ => {},
+   }
+}
+
+struct AsyncGuard {
+   request: *mut c_void,
+   state: *mut CallbackState,
+}
+
+impl Drop for AsyncGuard {
+   fn drop(&mut self) {
+      // SAFETY: the request is live and every initiating call returned before
+      // this drop runs, so no operation is left in flight on the handle.
+      unsafe { WinHttpCloseHandle(self.request) };
+      // SAFETY: the callback context stays alive until HANDLE_CLOSING.
+      let state = unsafe { &*self.state };
+      if !state.wait_closing(Duration::from_secs(5)) {
+         // A callback may still hold the context, so leak it rather than free
+         // memory under it.
+         return;
+      }
+      // SAFETY: HANDLE_CLOSING means no callback can reference the state.
+      unsafe { drop(Box::from_raw(self.state)) };
+   }
 }
 
 /// `url`'s body as text, within `limit` and [`TEXT_LIMIT`].
@@ -286,10 +412,9 @@ impl<'url> Target<'url> {
    }
 }
 
-/// GETs `url`, handing the body to `sink`. The whole request must finish
-/// within `limit`, so a trickling connection cannot hold Discord's start, and
-/// the body may not exceed `cap`, so a wrong site cannot fill the disk or the
-/// heap.
+/// GETs `url`, handing the body to `sink`. One absolute deadline covers every
+/// phase: each completion is awaited with what is left, and an expired deadline
+/// closes the request handle instead of starting another operation on it.
 #[expect(clippy::too_many_lines, reason = "one WinHTTP request, opened to closed")]
 fn get(
    url: &str,
@@ -299,7 +424,6 @@ fn get(
 ) -> misstep::Result<()> {
    let deadline = Instant::now() + limit;
    let target = Target::parse(url)?;
-
    let agent = wide("Sunbird");
    // SAFETY: `agent` is NUL-terminated.
    let session = Handle::new(
@@ -309,13 +433,24 @@ fn get(
             ACCESS_TYPE_AUTOMATIC_PROXY,
             ptr::null(),
             ptr::null(),
-            0,
+            FLAG_ASYNC,
          )
       },
       "WinHttpOpen",
    )?;
+   // SAFETY: a live session and a callback with the documented signature.
+   if unsafe { WinHttpSetStatusCallback(session.0, Some(on_status), CALLBACK_ALL_NOTIFICATIONS, 0) }
+      == usize::MAX
+   {
+      misstep::bail!("WinHttpSetStatusCallback: {}", last_error());
+   }
+   // Only the deadline in this function bounds the request, not WinHTTP's own
+   // per-operation timeouts.
    // SAFETY: a live session.
-   point_timeouts(&session, deadline, limit, url)?;
+   check(
+      unsafe { WinHttpSetTimeouts(session.0, 0, 0, 0, 0) },
+      "WinHttpSetTimeouts",
+   )?;
    let fast_fallback = 1u32;
    // Older Windows rejects the option, so the result is ignored.
    // SAFETY: a live session and a 4-byte BOOL.
@@ -335,57 +470,51 @@ fn get(
    )?;
    let (verb, path) = (wide("GET"), wide(target.path));
    // SAFETY: a live connection and NUL-terminated strings.
-   let request = Handle::new(
+   let raw_request = unsafe {
+      WinHttpOpenRequest(
+         connect.0,
+         verb.as_ptr(),
+         path.as_ptr(),
+         ptr::null(),
+         ptr::null(),
+         ptr::null(),
+         if target.secure { FLAG_SECURE } else { 0 },
+      )
+   };
+   if raw_request.is_null() {
+      misstep::bail!("WinHttpOpenRequest: {}", last_error());
+   }
+   let state = Box::into_raw(Box::new(CallbackState::new()));
+   // SAFETY: the state is the callback context and stays alive until `guard`
+   // drops after HANDLE_CLOSING.
+   let guard = AsyncGuard {
+      request: raw_request,
+      state,
+   };
+   // SAFETY: a live request, no headers or body, and a live callback context.
+   check(
       unsafe {
-         WinHttpOpenRequest(
-            connect.0,
-            verb.as_ptr(),
-            path.as_ptr(),
+         WinHttpSendRequest(
+            guard.request,
             ptr::null(),
+            0,
             ptr::null(),
-            ptr::null(),
-            if target.secure { FLAG_SECURE } else { 0 },
+            0,
+            0,
+            guard.state as usize,
          )
       },
-      "WinHttpOpenRequest",
-   )?;
-   // WinHTTP applies its timeouts per blocking call, so the send and the
-   // header wait would each get the whole budget from the session's values.
-   // Each phase gets what is left of the overall deadline instead.
-   point_timeouts(&request, deadline, limit, url)?;
-   // SAFETY: a live request with no headers or body.
-   check(
-      unsafe { WinHttpSendRequest(request.0, ptr::null(), 0, ptr::null(), 0, 0, 0) },
       "WinHttpSendRequest",
    )?;
-   point_timeouts(&request, deadline, limit, url)?;
-   // The receive timeout applies to each read, so a server that dribbles
-   // header bytes within it can hold the header wait far past the deadline.
-   // This option bounds the whole wait; both timeouts share the budget so
-   // its late notification cannot push the request over the deadline.
-   let header_ms = header_budget_ms(deadline, limit, url)?;
-   set_timeouts(&request, i32::try_from(header_ms).unwrap_or(i32::MAX))?;
-   // SAFETY: a live request handle and a 4-byte DWORD.
-   check(
-      unsafe {
-         WinHttpSetOption(
-            request.0,
-            OPTION_RECEIVE_RESPONSE_TIMEOUT,
-            (&raw const header_ms).cast(),
-            4,
-         )
-      },
-      "WinHttpSetOption",
-   )?;
+   // SAFETY: `guard.state` is alive until HANDLE_CLOSING.
+   unsafe { &*guard.state }.wait(deadline, limit, url, "WinHttpSendRequest")?;
    // SAFETY: the request was sent.
    check(
-      unsafe { WinHttpReceiveResponse(request.0, ptr::null_mut()) },
+      unsafe { WinHttpReceiveResponse(guard.request, ptr::null_mut()) },
       "WinHttpReceiveResponse",
    )?;
-   // The header wait can return success after the budget expired.
-   if Instant::now() >= deadline {
-      misstep::bail!("{url} took over {} s", limit.as_secs());
-   }
+   // SAFETY: `guard.state` is alive until HANDLE_CLOSING.
+   unsafe { &*guard.state }.wait(deadline, limit, url, "WinHttpReceiveResponse")?;
 
    let mut status = 0u32;
    let mut len = 4u32;
@@ -393,7 +522,7 @@ fn get(
    check(
       unsafe {
          WinHttpQueryHeaders(
-            request.0,
+            guard.request,
             QUERY_STATUS_CODE_NUMBER,
             ptr::null(),
             (&raw mut status).cast(),
@@ -407,39 +536,41 @@ fn get(
       misstep::bail!("{url}: HTTP {status}");
    }
 
-   let mut buf = vec![0u8; 64 << 10];
    let mut total = 0usize;
    loop {
-      point_timeouts(&request, deadline, limit, url)?;
-      // WinHTTP applies receive timeouts per blocking operation. Refresh it
-      // before every read so a late read cannot consume the original limit
-      // again and run past the request's overall deadline.
-      let mut read = 0u32;
-      // SAFETY: `buf` holds the `len` bytes asked for.
+      let state = unsafe { &*guard.state };
+      // SAFETY: `buffer` lives in `state` until `guard` drops after closing.
+      let buffer = state.buffer.get().cast::<u8>();
+      // SAFETY: a live request with a buffer that outlives the read. An async
+      // read reports its length through READ_COMPLETE, not an out parameter.
       check(
          unsafe {
             WinHttpReadData(
-               request.0,
-               buf.as_mut_ptr().cast(),
-               u32::try_from(buf.len()).unwrap_or(u32::MAX),
-               &raw mut read,
+               guard.request,
+               buffer.cast(),
+               u32::try_from(READ_CHUNK).unwrap_or(u32::MAX),
+               ptr::null_mut(),
             )
          },
          "WinHttpReadData",
       )?;
-      // A completed synchronous call may have crossed the deadline,
-      // including the EOF read. Never report success after the budget expired.
-      if Instant::now() >= deadline {
-         misstep::bail!("{url} took over {} s", limit.as_secs());
-      }
+      state.wait(deadline, limit, url, "WinHttpReadData")?;
+      let read = state
+         .inner
+         .lock()
+         .unwrap_or_else(|err| err.into_inner())
+         .read;
+      // SAFETY: WinHTTP wrote `read` bytes into `buffer` before publishing
+      // READ_COMPLETE, which `wait` synchronized with.
+      let chunk = unsafe { slice::from_raw_parts(buffer, read) };
       if read == 0 {
          return Ok(());
       }
-      total = total.saturating_add(read as usize);
+      total = total.saturating_add(read);
       if total > cap {
          misstep::bail!("{url} is larger than {cap} bytes");
       }
-      sink(&buf[..read as usize])?;
+      sink(chunk)?;
    }
 }
 
@@ -517,11 +648,11 @@ mod tests {
          "the server never sent the response headers"
       );
       assert!(
-         error.contains("WinHttpReadData") && error.contains("12002"),
-         "the request failed for a different reason: {error}"
+         error.contains("took over 2 s in WinHttpReadData"),
+         "the body read was not reached: {error}"
       );
       // The body only arrives when the server's eight-second wait expires,
-      // so anything near that wait is a late error rather than the deadline.
+      // so a deadline error here proves the read was reached and bounded.
       assert!(
          elapsed < Duration::from_secs(5),
          "request exceeded its overall deadline: {elapsed:?}"
@@ -572,24 +703,19 @@ mod tests {
       );
       let elapsed = started.elapsed();
       let _ = release_tx.send(());
-      // The option must have been set, the server must have sent partial
-      // headers, and the failure must be the header wait timing out. Any
-      // other error (a rejected option, for instance) passes this test
-      // without exercising the deadline.
+      // The server must have sent partial headers and the deadline must have
+      // expired in the header wait, not in an unrelated operation.
       let error = result.unwrap_err().to_string();
       assert!(
          headers_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
          "the server never sent partial headers"
       );
       assert!(
-         error.contains("took over 6 s")
-            || (error.contains("WinHttpReceiveResponse") && error.contains("12002")),
+         error.contains("took over 6 s in WinHttpReceiveResponse"),
          "the request failed for a different reason: {error}"
       );
-      // The header block only completes after the server releases the body,
-      // so a failure there is a late error rather than the deadline.
       assert!(
-         elapsed < Duration::from_secs(20),
+         elapsed < Duration::from_secs(8),
          "the header wait outlived the deadline: {elapsed:?}"
       );
       server.join().unwrap();
@@ -638,12 +764,11 @@ mod tests {
          "the server never sent partial headers"
       );
       assert!(
-         error.contains("took over 6 s")
-            || (error.contains("WinHttpReceiveResponse") && error.contains("12002")),
+         error.contains("took over 6 s in WinHttpReceiveResponse"),
          "the request failed for a different reason: {error}"
       );
       assert!(
-         elapsed < Duration::from_secs(20),
+         elapsed < Duration::from_secs(8),
          "the silent header wait outlived the deadline: {elapsed:?}"
       );
       server.join().unwrap();
@@ -651,45 +776,38 @@ mod tests {
 
    #[cfg(windows)]
    #[test]
-   fn a_budget_under_two_seconds_does_not_start_the_header_wait() {
+   fn a_fast_response_succeeds_within_a_short_budget() {
       use std::{
          io::{Read, Write},
          net::TcpListener,
-         sync::mpsc,
          thread,
-         time::{Duration, Instant},
+         time::Duration,
       };
 
       let listener = TcpListener::bind("127.0.0.1:0").unwrap();
       let address = listener.local_addr().unwrap();
-      let (release_tx, release_rx) = mpsc::channel();
       let server = thread::spawn(move || {
          let (mut stream, _) = listener.accept().unwrap();
          let mut request = [0u8; 1024];
          let _ = stream.read(&mut request);
-         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+         let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+         );
          let _ = stream.flush();
-         let _ = release_rx.recv_timeout(Duration::from_secs(2));
       });
 
-      let started = Instant::now();
-      let result = super::get(
-         &format!("http://{address}/short"),
-         Duration::from_millis(500),
+      let mut body = Vec::new();
+      super::get(
+         &format!("http://{address}/fast"),
+         Duration::from_secs(2),
          1024,
-         |_| Ok(()),
-      );
-      let elapsed = started.elapsed();
-      let _ = release_tx.send(());
-      let error = result.unwrap_err().to_string();
-      assert!(
-         error.contains("took over 0 s"),
-         "the request failed for a different reason: {error}"
-      );
-      assert!(
-         elapsed < Duration::from_secs(1),
-         "a short budget still blocked: {elapsed:?}"
-      );
+         |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+         },
+      )
+      .unwrap();
+      assert_eq!(body, b"ok".to_vec());
       server.join().unwrap();
    }
 
