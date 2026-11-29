@@ -44,7 +44,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
 | `crates/patcher-web` | `crates/patcher` compiled to wasm for the site. |
 | `crates/stand-in*` | Fake gateway library and demo to test hooks without Discord. |
 | `plugins/*/src/index.ts`, `manifest.ts` | Bundled plugins. `manifest.ts` exports a `Phoenix.Manifest`, which `web/tools/bundle-plugins.ts` writes as the `// @` lines opening the bundle, the only bundler `phoenix.nu` and `dev.ps1` use. `warning` shows on the site, `unlisted` keeps a plugin off the site and out of updates, and `permissions` grants APIs, which `crates/runtime/src/permissions.rs` refuses otherwise. |
-| `docs/phoenix-357206.*` | Phoenix schema extracted from the APK by `scripts/extract-schema.py`: 29 view kinds, 942 props, 63 host modules with 261 methods, 88 events, 48 `ic_mana_*` icons, and accessibility ids. Read this before decompiling. |
+| `docs/phoenix-356207.*` | Phoenix schema extracted from the APK by `scripts/extract-schema.py`: 29 view kinds, 855 props, 79 host modules with 433 methods, 109 events, 286 `ic_mana_*` icons, and accessibility ids. Read this before decompiling. |
 | `web/` | What CI deploys to assets.sunbird.tools with a `site.tar.gz` that `sunbird-tools/site` builds from (patcher wasm, loader libs, plugin bundles, `version.json`). Builds before `76bc0d7` fetch the last three from sunbird.tools, so the site keeps serving them at the same paths. |
 | `frida/` | Optional Frida gadget bootstrap for x86 debugging. |
 | `scripts/*.nu` | `phoenix.nu` builds, patches, and installs on a phone; `site.nu` builds the site's native libs and wasm. |
@@ -62,7 +62,7 @@ Read this file before changing code. Every fact here cost someone hours to learn
 
 ## Fast loop
 
-1. Check `docs/phoenix-357206.md` or `.json` before decompiling. After a Discord update, regenerate them with `python scripts/extract-schema.py splits/base.apk --version-code <code> --icons-from splits/config.hdpi.apk splits/config.xxhdpi.apk`: the icons moved out of `base.apk` into the density splits, and 357204 and later keep the host name table as newline-joined lines.
+1. Check `docs/phoenix-356207.md` or `.json` before decompiling. After a Discord update, regenerate them with `python scripts/extract-schema.py <dir with the splits>`.
 2. Run `.\scripts\dev.ps1 -Test` to run host tests for `phoenix-ui-mobile`, `phoenix-ui-desktop`, and `phoenix-wire` in under a second.
 3. Turn on the debug shell once on the phone (`dev.ps1` forwards port 4242):
    - `-HotReload <plugin>` reloads a plugin in ~200 ms without rebuilding the APK.
