@@ -131,46 +131,6 @@ def table_holding(inits: dict[str, list[str]], markers: set[str]) -> list[str]:
     return max(found, key=len, default=[])
 
 
-JOINED_ANCHOR = "\nNetworking.request\n"
-"""One entry of the table 357204 and later keep as newline-joined lines."""
-
-
-def joined_host_table(strings: list[str]) -> str | None:
-    """The host name table 357204 and later keep, whose lines are the numbers.
-
-    The builder joins string constants cut every 8000 bytes in the order of a
-    `filled-new-array`. One part holds the anchor. A second part without it
-    means the table was cut and this reader cannot order the parts, so it stops
-    instead of numbering one part's lines as if they were the whole table.
-    """
-    named = re.compile(r"^[A-Za-z@._-]+$")
-    anchored = [text for text in strings if JOINED_ANCHOR in text]
-    if not anchored:
-        return None
-    if len(anchored) > 1:
-        raise SystemExit(
-            f"host name table: {len(anchored)} strings hold the anchor, expected one"
-        )
-    # The upstream builder cuts joined table strings at 8000 bytes. If the
-    # anchor lives in a fragment at that boundary, a short final fragment may
-    # contain the remaining methods/events and be skipped by the heuristic
-    # below. Refuse to publish IDs from a potentially partial table.
-    if len(anchored[0].encode("utf-8")) >= 7900:
-        raise SystemExit(
-            "host name table: anchored fragment reaches the 8000-byte cut boundary; "
-            "refusing to write an incomplete schema"
-        )
-    for text in strings:
-        if text is anchored[0] or len(text) < 1000:
-            continue
-        lines = text.split("\n")
-        if len(lines) > 50 and all(named.match(line) for line in lines):
-            raise SystemExit(
-                "host name table: cut into parts, read the builder's filled-new-array"
-            )
-    return anchored[0]
-
-
 def extract_accessibility_ids(repo_root: Path) -> list[str]:
     patterns = set()
     scan_dirs = [
@@ -335,7 +295,10 @@ def build_markdown(schema: dict) -> str:
     icons = schema["manaIcons"]
     lines.append(f"## 7. Mana Icons (`res://ic_mana_*` — {len(icons)} total)")
     lines.append("")
-    lines.append("Full list is in `phoenix-" + str(ver) + ".json` under `manaIcons`.")
+    lines.append(
+        "Full list is in `phoenix-" + str(ver) + ".json` under `manaIcons`. "
+        "Commonly used icons:"
+    )
     lines.append("")
     common = [
         ic for ic in icons
@@ -348,14 +311,7 @@ def build_markdown(schema: dict) -> str:
             )
         )
     ][:40]
-    if common:
-        lines.append("Commonly used icons:")
-        lines.append("")
-        lines.append(", ".join(f"`res://{ic}`" for ic in common))
-    elif icons:
-        lines.append("No icon here matches the usual keywords, so this is the full list:")
-        lines.append("")
-        lines.append(", ".join(f"`res://{ic}`" for ic in icons))
+    lines.append(", ".join(f"`res://{ic}`" for ic in common))
     lines.append("")
     return "\n".join(lines)
 
@@ -371,19 +327,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--version-code",
-        default="357206",
+        default="356207",
         help="Discord versionCode label for output filenames",
     )
     parser.add_argument(
         "--out-dir",
         default=str(repo_root / "docs"),
         help="Output directory for JSON and Markdown reference files",
-    )
-    parser.add_argument(
-        "--icons-from",
-        nargs="*",
-        default=[],
-        help="Density splits whose ic_mana_* names join the base APK's",
     )
     parser.add_argument(
         "--check",
@@ -398,11 +348,8 @@ def main() -> None:
     with zipfile.ZipFile(apk_path) as zf:
         dex = zf.read("classes.dex")
         inits: dict[str, list[str]] = {}
-        all_strings: list[str] = []
         for name in sorted(n for n in zf.namelist() if re.fullmatch(r"classes\d*\.dex", n)):
-            data = zf.read(name)
-            inits.update(static_initializers(data))
-            all_strings.extend(parse_dex_strings(data))
+            inits.update(static_initializers(zf.read(name)))
         mana_icons = sorted(
             {
                 Path(name).stem
@@ -410,17 +357,6 @@ def main() -> None:
                 if "/ic_mana_" in name and name.startswith("res/drawable")
             }
         )
-
-    for extra in args.icons_from:
-        with zipfile.ZipFile(extra) as split:
-            mana_icons = sorted(
-                set(mana_icons)
-                | {
-                    Path(name).stem
-                    for name in split.namelist()
-                    if "/ic_mana_" in name and name.startswith("res/drawable")
-                }
-            )
 
     strings = parse_dex_strings(dex)
     view_kinds = [
@@ -453,28 +389,11 @@ def main() -> None:
     methods_by_mod: dict[str, dict[str, int]] = defaultdict(dict)
     events: dict[str, int] = {}
 
-    table = joined_host_table(all_strings)
-    if table is not None:
-        # One namespace numbered by line: the modules, their methods, the
-        # events, then the fields their results carry.
-        bare_mod_re = re.compile(r"^[A-Z][A-Za-z0-9_]+$")
-        joined_meth_re = re.compile(r"^([A-Z][A-Za-z0-9_]+)\.([A-Za-z0-9_]+)$")
-        joined_ev_re = re.compile(r"^(@[A-Za-z0-9_]+)$")
-        for number, name in enumerate(table.split("\n")):
-            if not name:
-                continue
-            if m := joined_meth_re.fullmatch(name):
-                methods_by_mod[m.group(1)][m.group(2)] = number
-            elif m := joined_ev_re.fullmatch(name):
-                events[m.group(1)] = number
-            elif bare_mod_re.fullmatch(name):
-                modules[name] = {"id": number, "methods": {}}
-    else:
-        for s in strings:
-            if m := meth_re.match(s):
-                methods_by_mod[m.group(1)][m.group(2)] = int(m.group(3))
-            elif m := ev_re.match(s):
-                events[m.group(1)] = int(m.group(2))
+    for s in strings:
+        if m := meth_re.match(s):
+            methods_by_mod[m.group(1)][m.group(2)] = int(m.group(3))
+        elif m := ev_re.match(s):
+            events[m.group(1)] = int(m.group(2))
 
     # Filter module names to real modules (either have methods or known standalone modules)
     non_modules = {"Pixel", "Top"}
@@ -492,11 +411,8 @@ def main() -> None:
                 modules[name] = {"id": mid, "methods": dict(sorted(methods_by_mod.get(name, {}).items()))}
 
     for mod, meths in methods_by_mod.items():
-        methods = dict(sorted(meths.items()))
-        if mod in modules:
-            modules[mod]["methods"] = methods
-        else:
-            modules[mod] = {"id": -1, "methods": methods}
+        if mod not in modules:
+            modules[mod] = {"id": -1, "methods": dict(sorted(meths.items()))}
 
     aids = extract_accessibility_ids(repo_root)
 
