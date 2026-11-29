@@ -581,7 +581,7 @@ pub(crate) fn arm64_b(site: usize, target: usize) -> Found<u32> {
    const B: u32 = 0x1400_0000;
    const REACH: isize = 1 << 27;
    let delta = target.wrapping_sub(site).cast_signed();
-   if !(-REACH..REACH).contains(&delta) || !delta.is_multiple_of(4) {
+   if !(-REACH..REACH).contains(&delta) || delta % 4 != 0 {
       return Err(format!(
          "{target:#x} is out of a branch's reach from {site:#x}"
       ));

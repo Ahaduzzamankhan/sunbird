@@ -2026,7 +2026,7 @@ pub fn composer_gift(image: &Image<'_>) -> Found<ComposerGift> {
       .read_u32(site)
       .ok_or("gift button branch is unmapped")?;
    let delta = target.cast_signed() - site.cast_signed();
-   if !delta.is_multiple_of(4) || !(-(1 << 27)..(1 << 27)).contains(&delta) {
+   if delta % 4 != 0 || !(-(1 << 27)..(1 << 27)).contains(&delta) {
       return Err(format!("gift button branch at {site:#x} out of B range"));
    }
    #[expect(
