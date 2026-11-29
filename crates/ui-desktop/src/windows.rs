@@ -182,6 +182,7 @@ unsafe extern "system" {
    fn PostMessageW(hwnd: *mut c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
    fn LoadIconW(instance: *mut c_void, name: *const u16) -> *mut c_void;
    fn CreateIconIndirect(info: *mut IconInfo) -> *mut c_void;
+   fn CopyIcon(icon: *mut c_void) -> *mut c_void;
    fn DestroyIcon(icon: *mut c_void) -> i32;
    fn CreatePopupMenu() -> *mut c_void;
    fn AppendMenuW(menu: *mut c_void, flags: u32, id: usize, item: *const u16) -> i32;
@@ -294,18 +295,37 @@ fn wide(text: &str) -> Vec<u16> {
 
 fn fill_wide<const N: usize>(dst: &mut [u16; N], text: &str) {
    dst.fill(0);
-   for (slot, unit) in dst
-      .iter_mut()
-      .take(N.saturating_sub(1))
-      .zip(text.encode_utf16())
-   {
-      *slot = unit;
+   let room = N.saturating_sub(1);
+   let mut len = 0;
+   for unit in text.encode_utf16() {
+      if len == room {
+         break;
+      }
+      dst[len] = unit;
+      len += 1;
+   }
+   // A cut between the halves of a surrogate pair leaves a lone high
+   // surrogate, which Win32 reads as a broken character. Drop it instead.
+   if len > 0 && (0xD800..0xDC00).contains(&dst[len - 1]) {
+      dst[len - 1] = 0;
    }
 }
 
 fn os_err(context: &str) -> Error {
    Error::Platform {
       message: format!("{context}: {}", std::io::Error::last_os_error()),
+   }
+}
+
+/// The shared `IDI_APPLICATION` icon, copied so the tray owns it: a shared
+/// icon must not be passed to `DestroyIcon`.
+unsafe fn fallback_icon() -> *mut c_void {
+   // SAFETY: `IDI_APPLICATION` is a shared system icon, and `CopyIcon` hands
+   // back one this process owns.
+   unsafe {
+      let shared = LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16);
+      let copy = CopyIcon(shared);
+      if copy.is_null() { shared } else { copy }
    }
 }
 
@@ -342,7 +362,7 @@ unsafe fn create_sunbird_icon() -> *mut c_void {
          0,
       );
       if color.is_null() || bits.is_null() {
-         return LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16);
+         return fallback_icon();
       }
       let pixels = std::slice::from_raw_parts_mut(bits.cast::<u32>(), (SIZE * SIZE) as usize);
       for y in 0..SIZE {
@@ -379,11 +399,7 @@ unsafe fn create_sunbird_icon() -> *mut c_void {
       if !mask.is_null() {
          DeleteObject(mask);
       }
-      if icon.is_null() {
-         LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16)
-      } else {
-         icon
-      }
+      if icon.is_null() { fallback_icon() } else { icon }
    }
 }
 
@@ -869,6 +885,62 @@ unsafe extern "system" {
    fn RegCloseKey(key: isize) -> i32;
 }
 
+/// `path` as a Run value's UTF-16, quoted the way `CommandLineToArgvW` reads
+/// one argument. `Path::display` would turn a name that is not valid Unicode
+/// into U+FFFD, which starts a different program.
+fn quoted_command(path: &Path) -> Vec<u16> {
+   use std::os::windows::ffi::OsStrExt as _;
+
+   const QUOTE: u16 = b'"' as u16;
+   const SLASH: u16 = b'\\' as u16;
+   let mut command = Vec::new();
+   command.push(QUOTE);
+   let mut slashes = 0;
+   for unit in path.as_os_str().encode_wide() {
+      if unit == SLASH {
+         slashes += 1;
+         continue;
+      }
+      // Windows treats backslashes before a quote as escapes.
+      let count = if unit == QUOTE {
+         slashes * 2 + 1
+      } else {
+         slashes
+      };
+      command.extend(std::iter::repeat_n(SLASH, count));
+      command.push(unit);
+      slashes = 0;
+   }
+   command.extend(std::iter::repeat_n(SLASH, slashes * 2));
+   command.push(QUOTE);
+   command.push(0);
+   command
+}
+
+#[cfg(test)]
+mod tests {
+   use std::path::Path;
+
+   use super::quoted_command;
+
+   /// The login entry's command line without its terminating NUL.
+   fn text(path: &str) -> String {
+      let units = quoted_command(Path::new(path));
+      assert_eq!(units.last(), Some(&0));
+      String::from_utf16(&units[..units.len() - 1]).unwrap()
+   }
+
+   #[test]
+   fn quotes_the_login_entry() {
+      assert_eq!(
+         text(r"C:\Users\a b\AppData\Local\Sunbird\sunbird.exe"),
+         r#""C:\Users\a b\AppData\Local\Sunbird\sunbird.exe""#
+      );
+      // A trailing backslash doubles, so it does not escape the closing quote.
+      assert_eq!(text("C:\\Sunbird\\"), "\"C:\\Sunbird\\\\\"");
+   }
+}
+
 /// `%LOCALAPPDATA%\Sunbird\sunbird.exe`, or the launcher that started this
 /// Discord when it is an installed `sunbird.exe`.
 fn launcher() -> Option<PathBuf> {
@@ -889,21 +961,11 @@ fn launcher() -> Option<PathBuf> {
 }
 
 fn set_autostart(enabled: bool) -> Result<(), Error> {
-   use std::os::windows::ffi::OsStrExt as _;
-
    let command = if enabled {
-      let launcher = launcher().ok_or_else(|| {
-         Error::Platform {
-            message: "the Sunbird launcher is not installed".to_owned(),
-         }
+      let launcher = launcher().ok_or_else(|| Error::Platform {
+         message: "the Sunbird launcher is not installed".to_owned(),
       })?;
-      let quoted = format!("\"{}\"", launcher.display());
-      Some(
-         std::ffi::OsStr::new(&quoted)
-            .encode_wide()
-            .chain([0])
-            .collect::<Vec<u16>>(),
-      )
+      Some(quoted_command(&launcher))
    } else {
       None
    };

@@ -1400,7 +1400,7 @@ mod tests {
    #[cfg(windows)]
    #[test]
    fn stub_decodes_as_written() {
-      let stub = stub(ignore, 7, 0x1000);
+      let stub = stub(ignore, 7);
       // The jump's 8-byte target is data.
       let code = &stub[..stub.len() - 8];
       let text = disasm(code, 0, 64)
