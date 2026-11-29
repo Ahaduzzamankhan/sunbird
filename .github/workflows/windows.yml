@@ -63,6 +63,6 @@ jobs:
             echo
             echo "[Download Windows artifacts]($ARTIFACT_URL)"
             echo
-            echo "- `phoenix.dll`"
-            echo "- `sunbird-windows-x86_64.exe`"
+            echo '- `phoenix.dll`'
+            echo '- `sunbird-windows-x86_64.exe`'
           } >> "$GITHUB_STEP_SUMMARY"
