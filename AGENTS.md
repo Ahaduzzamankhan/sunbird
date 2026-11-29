@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Phoenix Unlock patches Phoenix, Discord's native Rust client, and runs TypeScript plugins inside it. The mobile target is build 357.6 Alpha (`versionCode` 357206). "Phoenix" is Discord's client; the runtime, crates, and plugin global are all named `phoenix`.
+Phoenix Unlock patches Phoenix, Discord's native Rust client, and runs TypeScript plugins inside it. The mobile target is build 356.7 Alpha (`versionCode` 356207). "Phoenix" is Discord's client; the runtime, crates, and plugin global are all named `phoenix`.
 
 Read this file before changing code. Every fact here cost someone hours to learn.
 
