@@ -6,6 +6,7 @@ use std::{
       Mutex,
       PoisonError,
       atomic::{
+         AtomicBool,
          AtomicU32,
          Ordering,
       },
@@ -32,6 +33,9 @@ pub struct Line {
    pub text:  String,
 }
 static SECRETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Whether [`SECRETS`] holds anything, so the common session with no secret
+/// settings skips its lock on every log line.
+static REDACTING: AtomicBool = AtomicBool::new(false);
 
 /// Sets the values every later line is scrubbed of, each also in its
 /// URL-encoded form, since plugins put tokens in query strings.
@@ -44,6 +48,7 @@ pub fn redact(secrets: impl IntoIterator<Item = String>) {
       }
       all.push(secret);
    }
+   REDACTING.store(!all.is_empty(), Ordering::Release);
    *SECRETS.lock().unwrap_or_else(PoisonError::into_inner) = all;
 }
 
@@ -63,6 +68,9 @@ pub fn url_encoded(text: &str) -> String {
 }
 
 fn scrub(mut line: String) -> String {
+   if !REDACTING.load(Ordering::Acquire) {
+      return line;
+   }
    for secret in SECRETS
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
@@ -192,4 +200,67 @@ pub fn lines() -> Vec<Line> {
       .rev()
       .cloned()
       .collect()
+}
+
+#[cfg(test)]
+mod tests {
+   use super::{
+      REDACTED,
+      SECRETS,
+      scrub,
+   };
+
+   // These tests mutate process-global redaction state; keep each complete
+   // test (including benchmark loops) isolated from the other.
+   static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+   const BENCH_LINES: usize = 200_000;
+
+   /// What [`scrub`] did before it skipped the lock when nothing is redacted,
+   /// so the benchmark below measures that change and nothing else.
+   fn scrub_locked(mut line: String) -> String {
+      for secret in SECRETS
+         .lock()
+         .unwrap_or_else(std::sync::PoisonError::into_inner)
+         .iter()
+      {
+         if line.contains(secret.as_str()) {
+            line = line.replace(secret.as_str(), REDACTED);
+         }
+      }
+      line
+   }
+
+   #[test]
+   fn redacts_only_after_a_secret_is_set() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      super::redact(std::iter::empty());
+      assert_eq!(scrub("token abc".to_owned()), "token abc");
+      super::redact(["hunter2".to_owned()]);
+      assert_eq!(scrub("token hunter2 done".to_owned()), "token [redacted] done");
+      assert_eq!(super::url_encoded("a b"), "a%20b");
+      super::redact(std::iter::empty());
+      assert_eq!(scrub("hunter2".to_owned()), "hunter2");
+   }
+
+   /// `SUNBIRD_BENCH=1` prints, so CI can record what a log line costs with
+   /// the lock skipped against one that always takes it.
+   #[test]
+   fn bench_scrub_without_secrets() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+      if std::env::var_os("SUNBIRD_BENCH").is_none() {
+         return;
+      }
+      super::redact(std::iter::empty());
+      let started = std::time::Instant::now();
+      for _ in 0..BENCH_LINES {
+         std::hint::black_box(scrub(std::hint::black_box("a line".to_owned())));
+      }
+      let skipped = started.elapsed();
+      let started = std::time::Instant::now();
+      for _ in 0..BENCH_LINES {
+         std::hint::black_box(scrub_locked(std::hint::black_box("a line".to_owned())));
+      }
+      let locked = started.elapsed();
+      println!("scrub: {BENCH_LINES} lines, no lock {skipped:?}, global lock {locked:?}");
+   }
 }
