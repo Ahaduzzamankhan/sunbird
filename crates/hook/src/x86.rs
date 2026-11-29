@@ -1180,7 +1180,7 @@ pub unsafe fn observe(
    let mut code = stub(observer, ctx);
    // The stub ends in `jmp [rip]` on an aligned word that sunhook fills with
    // the original's entry before the function jumps to the stub.
-   while !(code.len() + JMP_RIP).is_multiple_of(8) {
+   while (code.len() + JMP_RIP) % 8 != 0 {
       code.push(0x90);
    }
    code.extend(absolute_jump(0));
