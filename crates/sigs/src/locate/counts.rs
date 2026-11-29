@@ -161,7 +161,7 @@ fn fills_slot(ix: &Index<'_>, func: &Func<'_>) -> bool {
    };
    let mut words = 0_u8;
    let mut fill = |offset: isize| {
-      if offset % 8 == 0
+      if offset.is_multiple_of(8)
          && let Ok(word @ 0..8) = usize::try_from(offset / 8)
       {
          words |= 1 << word;
