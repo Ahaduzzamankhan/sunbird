@@ -358,7 +358,7 @@ fn get(
       check(
          unsafe {
             WinHttpSetTimeouts(
-               session.0,
+               request.0,
                ms(limit),
                ms(limit),
                ms(limit),
