@@ -151,6 +151,15 @@ def joined_host_table(strings: list[str]) -> str | None:
         raise SystemExit(
             f"host name table: {len(anchored)} strings hold the anchor, expected one"
         )
+    # The upstream builder cuts joined table strings at 8000 bytes. If the
+    # anchor lives in a fragment at that boundary, a short final fragment may
+    # contain the remaining methods/events and be skipped by the heuristic
+    # below. Refuse to publish IDs from a potentially partial table.
+    if len(anchored[0].encode("utf-8")) >= 7900:
+        raise SystemExit(
+            "host name table: anchored fragment reaches the 8000-byte cut boundary; "
+            "refusing to write an incomplete schema"
+        )
     for text in strings:
         if text is anchored[0] or len(text) < 1000:
             continue
