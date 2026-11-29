@@ -326,10 +326,7 @@ def build_markdown(schema: dict) -> str:
     icons = schema["manaIcons"]
     lines.append(f"## 7. Mana Icons (`res://ic_mana_*` — {len(icons)} total)")
     lines.append("")
-    lines.append(
-        "Full list is in `phoenix-" + str(ver) + ".json` under `manaIcons`. "
-        "Commonly used icons:"
-    )
+    lines.append("Full list is in `phoenix-" + str(ver) + ".json` under `manaIcons`.")
     lines.append("")
     common = [
         ic for ic in icons
@@ -342,7 +339,14 @@ def build_markdown(schema: dict) -> str:
             )
         )
     ][:40]
-    lines.append(", ".join(f"`res://{ic}`" for ic in common))
+    if common:
+        lines.append("Commonly used icons:")
+        lines.append("")
+        lines.append(", ".join(f"`res://{ic}`" for ic in common))
+    elif icons:
+        lines.append("No icon here matches the usual keywords, so this is the full list:")
+        lines.append("")
+        lines.append(", ".join(f"`res://{ic}`" for ic in icons))
     lines.append("")
     return "\n".join(lines)
 
@@ -358,7 +362,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--version-code",
-        default="356207",
+        default="357206",
         help="Discord versionCode label for output filenames",
     )
     parser.add_argument(

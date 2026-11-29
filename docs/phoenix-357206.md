@@ -132,6 +132,8 @@ Call via `phoenix.bridge.invoke(moduleId, methodId, args, body)`.
 
 ## 7. Mana Icons (`res://ic_mana_*` — 48 total)
 
-Full list is in `phoenix-357206.json` under `manaIcons`. Commonly used icons:
+Full list is in `phoenix-357206.json` under `manaIcons`.
 
+No icon here matches the usual keywords, so this is the full list:
 
+`res://ic_mana_a`, `res://ic_mana_airplay`, `res://ic_mana_asterisk`, `res://ic_mana_b`, `res://ic_mana_bank`, `res://ic_mana_bluetooth`, `res://ic_mana_bold`, `res://ic_mana_book`, `res://ic_mana_broken_image`, `res://ic_mana_browser`, `res://ic_mana_camera_swap`, `res://ic_mana_candy`, `res://ic_mana_clips_gallery`, `res://ic_mana_cloud_upload`, `res://ic_mana_collection`, `res://ic_mana_contacts`, `res://ic_mana_crop`, `res://ic_mana_door_enter`, `res://ic_mana_experimental_microphone_speaking`, `res://ic_mana_experimental_microphone_speaking__secondary`, `res://ic_mana_filter`, `res://ic_mana_flower_star`, `res://ic_mana_goal`, `res://ic_mana_google_play_brand`, `res://ic_mana_google_play_brand__quaternary`, `res://ic_mana_google_play_brand__secondary`, `res://ic_mana_google_play_brand__tertiary`, `res://ic_mana_hd`, `res://ic_mana_italic`, `res://ic_mana_joystick`, `res://ic_mana_mana`, `res://ic_mana_minus`, `res://ic_mana_mobile_phone_plus`, `res://ic_mana_paintbrush_thin_minus`, `res://ic_mana_payment_type_visa`, `res://ic_mana_receipt`, `res://ic_mana_remix`, `res://ic_mana_remove_reaction`, `res://ic_mana_rotate`, `res://ic_mana_skull`, `res://ic_mana_strikethrough`, `res://ic_mana_synchronize`, `res://ic_mana_thread_warning`, `res://ic_mana_transcript`, `res://ic_mana_underline`, `res://ic_mana_user_status`, `res://ic_mana_video_lock`, `res://ic_mana_voice_bluetooth`

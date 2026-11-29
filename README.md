@@ -265,7 +265,7 @@ The site itself lives in [sunbird-tools/site](https://github.com/sunbird-tools/s
 
 Questions and bug reports are welcome in [Discord](https://discord.gg/jEmw3bC2m7) and [GitHub Issues](https://github.com/sunbird-tools/sunbird/issues). For a bug report, include your platform, the Sunbird version shown in Settings, the plugin involved if there is one, and what you did before it happened. Logs help, but remove tokens, message content, and anything private first.
 
-If you are changing code, read [AGENTS.md](AGENTS.md) first. It is the detailed map of the crates, build and debug workflows, signing and privacy rules, and code style. For Phoenix internals, start with the generated schema in [`docs/phoenix-356207.md`](docs/phoenix-356207.md) before decompiling anything again.
+If you are changing code, read [AGENTS.md](AGENTS.md) first. It is the detailed map of the crates, build and debug workflows, signing and privacy rules, and code style. For Phoenix internals, start with the generated schema in [`docs/phoenix-357206.md`](docs/phoenix-357206.md) before decompiling anything again.
 
 ## Contributors
 
