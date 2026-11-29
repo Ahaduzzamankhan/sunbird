@@ -302,7 +302,6 @@ unsafe extern "system" fn on_status(
          inner.error = Some(result.error);
          inner.completed = true;
       },
-      CALLBACK_HANDLE_CLOSING => {},
       _ => {},
    }
    drop(inner);
