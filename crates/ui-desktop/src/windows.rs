@@ -328,7 +328,8 @@ unsafe fn fallback_icon() -> *mut c_void {
    unsafe {
       let shared = LoadIconW(ptr::null_mut(), IDI_APPLICATION as *const u16);
       let copy = CopyIcon(shared);
-      if copy.is_null() { shared } else { copy }
+      // Never hand the shared system handle to code that calls DestroyIcon.
+      copy
    }
 }
 
@@ -514,6 +515,12 @@ fn run_tray_loop() {
       }
 
       let icon = create_sunbird_icon();
+      if icon.is_null() {
+         log::warn!("tray: could not create or copy a system icon");
+         *tray() = Tray::Gone;
+         DestroyWindow(hwnd);
+         return;
+      }
       if !add_tray_icon(hwnd, icon) {
          log::warn!("tray: Shell_NotifyIconW(NIM_ADD) failed");
          *tray() = Tray::Gone;
