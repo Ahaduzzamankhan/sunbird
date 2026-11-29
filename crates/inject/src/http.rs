@@ -349,7 +349,7 @@ fn get(
    let mut total = 0usize;
    loop {
       let remaining = deadline.saturating_duration_since(Instant::now());
-      if remaining.is_zero() {
+      if remaining < Duration::from_millis(1) {
          misstep::bail!("{url} took over {} s", limit.as_secs());
       }
       // WinHTTP applies receive timeouts per blocking operation. Refresh it
@@ -357,6 +357,7 @@ fn get(
       // again and run past the request's overall deadline.
       check(
          unsafe {
+            // SAFETY: request.0 is a live WinHTTP handle owned by request.
             WinHttpSetTimeouts(
                request.0,
                ms(limit),
@@ -435,20 +436,28 @@ mod tests {
          time::{Duration, Instant},
       };
 
+      use std::sync::mpsc;
+
       let listener = TcpListener::bind("127.0.0.1:0").unwrap();
       let address = listener.local_addr().unwrap();
+      let (headers_tx, headers_rx) = mpsc::channel();
+      let (release_tx, release_rx) = mpsc::channel();
       let server = thread::spawn(move || {
          let (mut stream, _) = listener.accept().unwrap();
          let mut request = [0u8; 1024];
          let _ = stream.read(&mut request);
          let _ = stream.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 200 OK\\r\\nContent-Length: 1\\r\\nConnection: close\\r\\n\\r\\n",
          );
          let _ = stream.flush();
-         thread::sleep(Duration::from_millis(400));
+         headers_tx.send(()).unwrap();
+         // Keep the body withheld until the client has returned. The bounded
+         // wait also releases the client if the timeout regresses to infinite.
+         let _ = release_rx.recv_timeout(Duration::from_secs(1));
          let _ = stream.write_all(b"x");
       });
 
+      headers_rx.recv_timeout(Duration::from_secs(1)).unwrap();
       let started = Instant::now();
       let result = super::get(
          &format!("http://{address}/slow"),
@@ -456,11 +465,12 @@ mod tests {
          1024,
          |_| Ok(()),
       );
+      let elapsed = started.elapsed();
+      let _ = release_tx.send(());
       assert!(result.is_err(), "slow response unexpectedly succeeded");
       assert!(
-         started.elapsed() < Duration::from_secs(2),
-         "request exceeded its overall deadline: {:?}",
-         started.elapsed()
+         elapsed < Duration::from_millis(750),
+         "request exceeded its overall deadline: {elapsed:?}"
       );
       server.join().unwrap();
    }
