@@ -213,6 +213,7 @@ mod tests {
    // These tests mutate process-global redaction state; keep each complete
    // test (including benchmark loops) isolated from the other.
    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+   const BENCH_LINES: usize = 200_000;
 
    /// What [`scrub`] did before it skipped the lock when nothing is redacted,
    /// so the benchmark below measures that change and nothing else.
@@ -246,21 +247,20 @@ mod tests {
    #[test]
    fn bench_scrub_without_secrets() {
       let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-      const LINES: usize = 200_000;
       if std::env::var_os("SUNBIRD_BENCH").is_none() {
          return;
       }
       super::redact(std::iter::empty());
       let started = std::time::Instant::now();
-      for _ in 0..LINES {
+      for _ in 0..BENCH_LINES {
          std::hint::black_box(scrub(std::hint::black_box("a line".to_owned())));
       }
       let skipped = started.elapsed();
       let started = std::time::Instant::now();
-      for _ in 0..LINES {
+      for _ in 0..BENCH_LINES {
          std::hint::black_box(scrub_locked(std::hint::black_box("a line".to_owned())));
       }
       let locked = started.elapsed();
-      println!("scrub: {LINES} lines, no lock {skipped:?}, global lock {locked:?}");
+      println!("scrub: {BENCH_LINES} lines, no lock {skipped:?}, global lock {locked:?}");
    }
 }
