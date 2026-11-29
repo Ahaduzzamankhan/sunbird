@@ -14,8 +14,10 @@ use std::{
    ptr,
    slice,
    sync::{
+      Arc,
       Condvar,
       Mutex,
+      PoisonError,
    },
    time::{
       Duration,
@@ -190,12 +192,11 @@ fn wide(text: &str) -> Vec<u16> {
 struct CallbackState {
    inner: Mutex<CallbackInner>,
    done: Condvar,
-   buffer: UnsafeCell<[u8; READ_CHUNK]>,
+   buffer: UnsafeCell<Box<[u8]>>,
 }
 
 struct CallbackInner {
    completed: bool,
-   closing: bool,
    error: Option<u32>,
    read: usize,
 }
@@ -209,12 +210,11 @@ impl CallbackState {
       Self {
          inner: Mutex::new(CallbackInner {
             completed: false,
-            closing: false,
             error: None,
             read: 0,
          }),
          done: Condvar::new(),
-         buffer: UnsafeCell::new([0; READ_CHUNK]),
+         buffer: UnsafeCell::new(vec![0; READ_CHUNK].into_boxed_slice()),
       }
    }
 
@@ -225,8 +225,8 @@ impl CallbackState {
       url: &str,
       what: &str,
    ) -> misstep::Result<()> {
-      let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-      while !inner.completed && !inner.closing {
+      let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+      while !inner.completed {
          let left = deadline.saturating_duration_since(Instant::now());
          if left.is_zero() {
             misstep::bail!("{url} took over {} s in {what}", limit.as_secs());
@@ -234,34 +234,20 @@ impl CallbackState {
          let (next, _) = self
             .done
             .wait_timeout(inner, left)
-            .unwrap_or_else(|err| err.into_inner());
+            .unwrap_or_else(PoisonError::into_inner);
          inner = next;
-      }
-      if inner.closing && !inner.completed {
-         misstep::bail!("{url} closed during {what}");
       }
       inner.completed = false;
       if let Some(code) = inner.error.take() {
          misstep::bail!("{url}: {what} failed with WinHTTP error {code}");
       }
-      Ok(())
-   }
-
-   fn wait_closing(&self, timeout: Duration) -> bool {
-      let until = Instant::now() + timeout;
-      let mut inner = self.inner.lock().unwrap_or_else(|err| err.into_inner());
-      while !inner.closing {
-         let left = until.saturating_duration_since(Instant::now());
-         if left.is_zero() {
-            return false;
-         }
-         let (next, _) = self
-            .done
-            .wait_timeout(inner, left)
-            .unwrap_or_else(|err| err.into_inner());
-         inner = next;
+      drop(inner);
+      // A completion can land just before the deadline; never start the next
+      // phase on a request whose budget has already expired.
+      if Instant::now() >= deadline {
+         misstep::bail!("{url} took over {} s in {what}", limit.as_secs());
       }
-      true
+      Ok(())
    }
 }
 
@@ -270,24 +256,24 @@ unsafe extern "system" fn on_status(
    context: usize,
    status: u32,
    info: *mut c_void,
-   _len: u32,
+   len: u32,
 ) {
    if context == 0 {
       return;
    }
-   // SAFETY: the context is the live `CallbackState` passed to
-   // `WinHttpSendRequest`, kept alive until HANDLE_CLOSING is observed.
-   let state = unsafe { &*(context as *const CallbackState) };
+   // SAFETY: the context comes from an `Arc::into_raw` held by the request
+   // until HANDLE_CLOSING. Increment before using it so this callback keeps
+   // the state alive even if `get` has already returned.
+   unsafe { Arc::increment_strong_count(context as *const CallbackState) };
+   // SAFETY: the increment above gives this callback its own reference.
+   let state = unsafe { Arc::from_raw(context as *const CallbackState) };
    match status {
       CALLBACK_SEND_COMPLETE | CALLBACK_HEADERS_AVAILABLE | CALLBACK_READ_COMPLETE => {
-         let mut inner = state.inner.lock().unwrap_or_else(|err| err.into_inner());
+         let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
          if status == CALLBACK_READ_COMPLETE {
-            // SAFETY: READ_COMPLETE supplies an `AsyncResult` in `info`.
-            let result = unsafe { &*info.cast::<AsyncResult>() };
-            inner.read = result.result;
-            if result.error != 0 {
-               inner.error = Some(result.error);
-            }
+            // READ_COMPLETE reports the byte count in `len`; the bytes are
+            // already in the buffer handed to WinHttpReadData.
+            inner.read = len as usize;
          }
          inner.completed = true;
          drop(inner);
@@ -296,17 +282,16 @@ unsafe extern "system" fn on_status(
       CALLBACK_REQUEST_ERROR => {
          // SAFETY: REQUEST_ERROR supplies an `AsyncResult` in `info`.
          let result = unsafe { &*info.cast::<AsyncResult>() };
-         let mut inner = state.inner.lock().unwrap_or_else(|err| err.into_inner());
+         let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
          inner.error = Some(result.error);
          inner.completed = true;
          drop(inner);
          state.done.notify_all();
       },
       CALLBACK_HANDLE_CLOSING => {
-         let mut inner = state.inner.lock().unwrap_or_else(|err| err.into_inner());
-         inner.closing = true;
-         drop(inner);
-         state.done.notify_all();
+         // SAFETY: release the reference the request held for its callbacks.
+         // No callback follows HANDLE_CLOSING.
+         unsafe { drop(Arc::from_raw(context as *const CallbackState)) };
       },
       _ => {},
    }
@@ -314,7 +299,7 @@ unsafe extern "system" fn on_status(
 
 struct AsyncGuard {
    request: *mut c_void,
-   state: *mut CallbackState,
+   state: Arc<CallbackState>,
 }
 
 impl Drop for AsyncGuard {
@@ -322,15 +307,8 @@ impl Drop for AsyncGuard {
       // SAFETY: the request is live and every initiating call returned before
       // this drop runs, so no operation is left in flight on the handle.
       unsafe { WinHttpCloseHandle(self.request) };
-      // SAFETY: the callback context stays alive until HANDLE_CLOSING.
-      let state = unsafe { &*self.state };
-      if !state.wait_closing(Duration::from_secs(5)) {
-         // A callback may still hold the context, so leak it rather than free
-         // memory under it.
-         return;
-      }
-      // SAFETY: HANDLE_CLOSING means no callback can reference the state.
-      unsafe { drop(Box::from_raw(self.state)) };
+      // The `Arc` field drops after this: callbacks hold their own references
+      // until HANDLE_CLOSING, so cleanup never waits past the deadline.
    }
 }
 
@@ -484,9 +462,10 @@ fn get(
    if raw_request.is_null() {
       misstep::bail!("WinHttpOpenRequest: {}", last_error());
    }
-   let state = Box::into_raw(Box::new(CallbackState::new()));
-   // SAFETY: the state is the callback context and stays alive until `guard`
-   // drops after HANDLE_CLOSING.
+   let state = Arc::new(CallbackState::new());
+   // SAFETY: `context` belongs to the callbacks and is released at
+   // HANDLE_CLOSING; `get` keeps its own reference through `guard`.
+   let context = Arc::into_raw(Arc::clone(&state)) as usize;
    let guard = AsyncGuard {
       request: raw_request,
       state,
@@ -501,20 +480,18 @@ fn get(
             ptr::null(),
             0,
             0,
-            guard.state as usize,
+            context,
          )
       },
       "WinHttpSendRequest",
    )?;
-   // SAFETY: `guard.state` is alive until HANDLE_CLOSING.
-   unsafe { &*guard.state }.wait(deadline, limit, url, "WinHttpSendRequest")?;
+   guard.state.wait(deadline, limit, url, "WinHttpSendRequest")?;
    // SAFETY: the request was sent.
    check(
       unsafe { WinHttpReceiveResponse(guard.request, ptr::null_mut()) },
       "WinHttpReceiveResponse",
    )?;
-   // SAFETY: `guard.state` is alive until HANDLE_CLOSING.
-   unsafe { &*guard.state }.wait(deadline, limit, url, "WinHttpReceiveResponse")?;
+   guard.state.wait(deadline, limit, url, "WinHttpReceiveResponse")?;
 
    let mut status = 0u32;
    let mut len = 4u32;
@@ -538,9 +515,9 @@ fn get(
 
    let mut total = 0usize;
    loop {
-      let state = unsafe { &*guard.state };
-      // SAFETY: `buffer` lives in `state` until `guard` drops after closing.
-      let buffer = state.buffer.get().cast::<u8>();
+      let state = guard.state.as_ref();
+      // SAFETY: the boxed buffer lives in `state` until `guard` drops.
+      let buffer = unsafe { (*state.buffer.get()).as_mut_ptr() };
       // SAFETY: a live request with a buffer that outlives the read. An async
       // read reports its length through READ_COMPLETE, not an out parameter.
       check(
@@ -558,7 +535,7 @@ fn get(
       let read = state
          .inner
          .lock()
-         .unwrap_or_else(|err| err.into_inner())
+         .unwrap_or_else(PoisonError::into_inner)
          .read;
       // SAFETY: WinHTTP wrote `read` bytes into `buffer` before publishing
       // READ_COMPLETE, which `wait` synchronized with.
