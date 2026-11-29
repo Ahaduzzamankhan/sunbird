@@ -25,6 +25,10 @@ const QUERY_STATUS_CODE_NUMBER: u32 = 0x13 | 0x2000_0000;
 const OPTION_IPV6_FAST_FALLBACK: u32 = 140;
 /// How long a read may wait on a silent connection.
 const STALL: Duration = Duration::from_secs(30);
+/// `version.json` is a few KiB; anything near this is not it.
+const TEXT_LIMIT: usize = 4 << 20;
+/// A loader is a couple of MB, and the launcher writes what it gets to disk.
+const DOWNLOAD_LIMIT: usize = 64 << 20;
 
 #[link(name = "winhttp")]
 unsafe extern "system" {
@@ -157,10 +161,10 @@ fn wide(text: &str) -> Vec<u16> {
    text.encode_utf16().chain([0]).collect()
 }
 
-/// `url`'s body as text, within `limit`.
+/// `url`'s body as text, within `limit` and [`TEXT_LIMIT`].
 pub fn text(url: &str, limit: Duration) -> misstep::Result<String> {
    let mut body = Vec::new();
-   get(url, limit, |chunk| {
+   get(url, limit, TEXT_LIMIT, |chunk| {
       body.extend_from_slice(chunk);
       Ok(())
    })?;
@@ -170,7 +174,7 @@ pub fn text(url: &str, limit: Duration) -> misstep::Result<String> {
 /// Writes `url`'s body to `dest`, within `limit`.
 pub fn download(url: &str, dest: &Path, limit: Duration) -> misstep::Result<()> {
    let mut file = BufWriter::new(File::create(dest).context("creating the download")?);
-   get(url, limit, |chunk| {
+   get(url, limit, DOWNLOAD_LIMIT, |chunk| {
       Ok(file.write_all(chunk).context("writing the download")?)
    })?;
    Ok(file.flush().context("writing the download")?)
@@ -191,10 +195,23 @@ impl<'url> Target<'url> {
          _ => misstep::bail!("{url} is not an http(s) URL"),
       };
       let (authority, path) = rest.find('/').map_or((rest, "/"), |at| rest.split_at(at));
+      // WinHTTP connects to a bare host and port. A query with no path, a
+      // user, or an empty authority is refused here instead of handed to it.
+      if authority.is_empty() || authority.contains(['?', '#', '@']) {
+         misstep::bail!("{url} has no plain host");
+      }
       let (host, port) = match authority.rsplit_once(':') {
          Some((host, port)) => (host, port.parse::<u16>().context("the URL's port")?),
          None => (authority, if secure { 443 } else { 80 }),
       };
+      // An IPv6 literal is bracketed in a URL, and WinHTTP wants it bare.
+      let host = host
+         .strip_prefix('[')
+         .and_then(|host| host.strip_suffix(']'))
+         .unwrap_or(host);
+      if host.is_empty() {
+         misstep::bail!("{url} has no host");
+      }
       Ok(Self {
          secure,
          host,
@@ -205,11 +222,14 @@ impl<'url> Target<'url> {
 }
 
 /// GETs `url`, handing the body to `sink`. The whole request must finish
-/// within `limit`, so a trickling connection cannot hold Discord's start.
+/// within `limit`, so a trickling connection cannot hold Discord's start, and
+/// the body may not exceed `cap`, so a wrong site cannot fill the disk or the
+/// heap.
 #[expect(clippy::too_many_lines, reason = "one WinHTTP request, opened to closed")]
 fn get(
    url: &str,
    limit: Duration,
+   cap: usize,
    mut sink: impl FnMut(&[u8]) -> misstep::Result<()>,
 ) -> misstep::Result<()> {
    let deadline = Instant::now() + limit;
@@ -308,6 +328,7 @@ fn get(
    }
 
    let mut buf = vec![0u8; 64 << 10];
+   let mut total = 0usize;
    loop {
       if Instant::now() > deadline {
          misstep::bail!("{url} took over {} s", limit.as_secs());
@@ -328,6 +349,49 @@ fn get(
       if read == 0 {
          return Ok(());
       }
+      total = total.saturating_add(read as usize);
+      if total > cap {
+         misstep::bail!("{url} is larger than {cap} bytes");
+      }
       sink(&buf[..read as usize])?;
+   }
+}
+
+#[cfg(test)]
+mod tests {
+   use super::Target;
+
+   #[test]
+   fn parses_the_urls_the_launcher_fetches() {
+      let loader =
+         Target::parse("https://assets.sunbird.tools/plugins/phoenix-windows-x86_64.dll").unwrap();
+      assert!(loader.secure);
+      assert_eq!(loader.host, "assets.sunbird.tools");
+      assert_eq!(loader.port, 443);
+      assert_eq!(loader.path, "/plugins/phoenix-windows-x86_64.dll");
+
+      let local = Target::parse("http://127.0.0.1:8765/version.json").unwrap();
+      assert!(!local.secure);
+      assert_eq!((local.host, local.port), ("127.0.0.1", 8765));
+      assert_eq!(local.path, "/version.json");
+
+      let bare = Target::parse("https://127.0.0.1").unwrap();
+      assert_eq!((bare.host, bare.port, bare.path), ("127.0.0.1", 443, "/"));
+
+      let v6 = Target::parse("https://[::1]:8443/x").unwrap();
+      assert_eq!((v6.host, v6.port), ("::1", 8443));
+   }
+
+   #[test]
+   fn refuses_urls_winhttp_cannot_connect_to() {
+      for bad in [
+         "ftp://assets.sunbird.tools/version.json",
+         "https:///version.json",
+         "https://assets.sunbird.tools?x=1",
+         "https://user@assets.sunbird.tools/version.json",
+         "https://[]/x",
+      ] {
+         assert!(Target::parse(bad).is_err(), "{bad}");
+      }
    }
 }
