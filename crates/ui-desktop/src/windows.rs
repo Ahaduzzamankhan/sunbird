@@ -1,6 +1,9 @@
 use std::{
    ffi::c_void,
-   path::PathBuf,
+   path::{
+      Path,
+      PathBuf,
+   },
    ptr,
    sync::{
       Mutex,
