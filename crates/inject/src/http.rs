@@ -465,6 +465,7 @@ mod tests {
 
       let listener = TcpListener::bind("127.0.0.1:0").unwrap();
       let address = listener.local_addr().unwrap();
+      let (headers_tx, headers_rx) = mpsc::channel();
       let (release_tx, release_rx) = mpsc::channel();
       let server = thread::spawn(move || {
          let (mut stream, _) = listener.accept().unwrap();
@@ -474,6 +475,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
          );
          let _ = stream.flush();
+         let _ = headers_tx.send(());
          // Keep the body withheld until the client has returned. The bounded
          // wait also releases the client if the timeout regresses to infinite.
          let _ = release_rx.recv_timeout(Duration::from_secs(8));
@@ -489,7 +491,15 @@ mod tests {
       );
       let elapsed = started.elapsed();
       let _ = release_tx.send(());
-      assert!(result.is_err(), "slow response unexpectedly succeeded");
+      let error = result.unwrap_err().to_string();
+      assert!(
+         headers_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+         "the server never sent the response headers"
+      );
+      assert!(
+         error.contains("WinHttpReadData") && error.contains("12002"),
+         "the request failed for a different reason: {error}"
+      );
       // The body only arrives when the server's eight-second wait expires,
       // so anything near that wait is a late error rather than the deadline.
       assert!(
@@ -512,13 +522,15 @@ mod tests {
 
       let listener = TcpListener::bind("127.0.0.1:0").unwrap();
       let address = listener.local_addr().unwrap();
+      let (headers_tx, headers_rx) = mpsc::channel();
       let (release_tx, release_rx) = mpsc::channel();
       let server = thread::spawn(move || {
          let (mut stream, _) = listener.accept().unwrap();
          let mut request = [0u8; 1024];
          let _ = stream.read(&mut request);
-         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nX-Pad: x\r\n");
          let _ = stream.flush();
+         let _ = headers_tx.send(());
          // Keep sending header fields, but never the blank line that ends
          // the block. Each field arrives well inside the receive timeout.
          for _ in 0..40 {
@@ -540,7 +552,19 @@ mod tests {
       );
       let elapsed = started.elapsed();
       let _ = release_tx.send(());
-      assert!(result.is_err(), "a trickling header unexpectedly succeeded");
+      // The option must have been set, the server must have sent partial
+      // headers, and the failure must be the header wait timing out. Any
+      // other error (a rejected option, for instance) passes this test
+      // without exercising the deadline.
+      let error = result.unwrap_err().to_string();
+      assert!(
+         headers_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+         "the server never sent partial headers"
+      );
+      assert!(
+         error.contains("WinHttpReceiveResponse") && error.contains("12002"),
+         "the request failed for a different reason: {error}"
+      );
       // The header block only completes after the server's eight-second
       // wait, so anything near that wait is a late error, not the deadline.
       assert!(
