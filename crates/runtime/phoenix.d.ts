@@ -1140,7 +1140,7 @@ declare namespace Phoenix {
 
   interface Bridge {
     /// Invokes a native Phoenix host module method by its `hh.jb` numeric IDs (see
-    /// `docs/phoenix-357206.md`). Keys in `args` may be numeric `hh.jb` field IDs as strings
+    /// `docs/phoenix-356207.md`). Keys in `args` may be numeric `hh.jb` field IDs as strings
     /// (e.g. `"421"`) or known Phoenix prop names.
     invoke(
       moduleId: number,
