@@ -23,6 +23,7 @@ const ACCESS_TYPE_AUTOMATIC_PROXY: u32 = 4;
 const FLAG_SECURE: u32 = 0x0080_0000;
 const QUERY_STATUS_CODE_NUMBER: u32 = 0x13 | 0x2000_0000;
 const OPTION_IPV6_FAST_FALLBACK: u32 = 140;
+const OPTION_RECEIVE_RESPONSE_TIMEOUT: u32 = 7;
 /// How long a read may wait on a silent connection.
 const STALL: Duration = Duration::from_secs(30);
 /// `version.json` is a few KiB; anything near this is not it.
@@ -161,6 +162,34 @@ fn wide(text: &str) -> Vec<u16> {
    text.encode_utf16().chain([0]).collect()
 }
 
+/// The budget left for one blocking call, in milliseconds. Floored at one
+/// second because a sub-second value does not time a blocking call out on the
+/// Windows runners here (a 150 ms budget let a read wait a full second), and
+/// zero would mean no timeout at all.
+fn budget_ms(deadline: Instant, limit: Duration, url: &str) -> misstep::Result<u32> {
+   let left = deadline.saturating_duration_since(Instant::now());
+   if left < Duration::from_millis(1) {
+      misstep::bail!("{url} took over {} s", limit.as_secs());
+   }
+   Ok(u32::try_from(left.min(STALL).as_millis().max(1000)).unwrap_or(u32::MAX))
+}
+
+/// Points `handle`'s timeouts at what is left of the request's overall
+/// deadline.
+fn point_timeouts(
+   handle: &Handle,
+   deadline: Instant,
+   limit: Duration,
+   url: &str,
+) -> misstep::Result<()> {
+   let ms = i32::try_from(budget_ms(deadline, limit, url)?).unwrap_or(i32::MAX);
+   // SAFETY: a live WinHTTP handle owned by `handle`.
+   check(
+      unsafe { WinHttpSetTimeouts(handle.0, ms, ms, ms, ms) },
+      "WinHttpSetTimeouts",
+   )
+}
+
 /// `url`'s body as text, within `limit` and [`TEXT_LIMIT`].
 pub fn text(url: &str, limit: Duration) -> misstep::Result<String> {
    let mut body = Vec::new();
@@ -252,7 +281,6 @@ fn get(
 ) -> misstep::Result<()> {
    let deadline = Instant::now() + limit;
    let target = Target::parse(url)?;
-   let ms = |time: Duration| i32::try_from(time.as_millis()).unwrap_or(i32::MAX);
 
    let agent = wide("Sunbird");
    // SAFETY: `agent` is NUL-terminated.
@@ -269,18 +297,7 @@ fn get(
       "WinHttpOpen",
    )?;
    // SAFETY: a live session.
-   check(
-      unsafe {
-         WinHttpSetTimeouts(
-            session.0,
-            ms(limit),
-            ms(limit),
-            ms(limit),
-            ms(limit.min(STALL)),
-         )
-      },
-      "WinHttpSetTimeouts",
-   )?;
+   point_timeouts(&session, deadline, limit, url)?;
    let fast_fallback = 1u32;
    // Older Windows rejects the option, so the result is ignored.
    // SAFETY: a live session and a 4-byte BOOL.
@@ -314,16 +331,41 @@ fn get(
       },
       "WinHttpOpenRequest",
    )?;
+   // WinHTTP applies its timeouts per blocking call, so the send and the
+   // header wait would each get the whole budget from the session's values.
+   // Each phase gets what is left of the overall deadline instead.
+   point_timeouts(&request, deadline, limit, url)?;
    // SAFETY: a live request with no headers or body.
    check(
       unsafe { WinHttpSendRequest(request.0, ptr::null(), 0, ptr::null(), 0, 0, 0) },
       "WinHttpSendRequest",
+   )?;
+   point_timeouts(&request, deadline, limit, url)?;
+   // The receive timeout applies to each read, so a server that dribbles
+   // header bytes within it can hold the header wait far past the deadline.
+   // This option bounds the whole wait.
+   let header_ms = budget_ms(deadline, limit, url)?;
+   // SAFETY: a live request handle and a 4-byte DWORD.
+   check(
+      unsafe {
+         WinHttpSetOption(
+            request.0,
+            OPTION_RECEIVE_RESPONSE_TIMEOUT,
+            (&raw const header_ms).cast(),
+            4,
+         )
+      },
+      "WinHttpSetOption",
    )?;
    // SAFETY: the request was sent.
    check(
       unsafe { WinHttpReceiveResponse(request.0, ptr::null_mut()) },
       "WinHttpReceiveResponse",
    )?;
+   // The header wait can return success after the budget expired.
+   if Instant::now() >= deadline {
+      misstep::bail!("{url} took over {} s", limit.as_secs());
+   }
 
    let mut status = 0u32;
    let mut len = 4u32;
@@ -348,26 +390,10 @@ fn get(
    let mut buf = vec![0u8; 64 << 10];
    let mut total = 0usize;
    loop {
-      let remaining = deadline.saturating_duration_since(Instant::now());
-      if remaining < Duration::from_millis(1) {
-         misstep::bail!("{url} took over {} s", limit.as_secs());
-      }
+      point_timeouts(&request, deadline, limit, url)?;
       // WinHTTP applies receive timeouts per blocking operation. Refresh it
       // before every read so a late read cannot consume the original limit
       // again and run past the request's overall deadline.
-      check(
-         unsafe {
-            // SAFETY: request.0 is a live WinHTTP handle owned by request.
-            WinHttpSetTimeouts(
-               request.0,
-               ms(limit),
-               ms(limit),
-               ms(limit),
-               ms(remaining.min(STALL)),
-            )
-         },
-         "WinHttpSetTimeouts",
-      )?;
       let mut read = 0u32;
       // SAFETY: `buf` holds the `len` bytes asked for.
       check(
@@ -432,45 +458,94 @@ mod tests {
       use std::{
          io::{Read, Write},
          net::TcpListener,
+         sync::mpsc,
          thread,
          time::{Duration, Instant},
       };
 
-      use std::sync::mpsc;
-
       let listener = TcpListener::bind("127.0.0.1:0").unwrap();
       let address = listener.local_addr().unwrap();
-      let (headers_tx, headers_rx) = mpsc::channel();
       let (release_tx, release_rx) = mpsc::channel();
       let server = thread::spawn(move || {
          let (mut stream, _) = listener.accept().unwrap();
          let mut request = [0u8; 1024];
          let _ = stream.read(&mut request);
          let _ = stream.write_all(
-            b"HTTP/1.1 200 OK\\r\\nContent-Length: 1\\r\\nConnection: close\\r\\n\\r\\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
          );
          let _ = stream.flush();
-         headers_tx.send(()).unwrap();
          // Keep the body withheld until the client has returned. The bounded
          // wait also releases the client if the timeout regresses to infinite.
-         let _ = release_rx.recv_timeout(Duration::from_secs(1));
+         let _ = release_rx.recv_timeout(Duration::from_secs(8));
          let _ = stream.write_all(b"x");
       });
 
-      headers_rx.recv_timeout(Duration::from_secs(1)).unwrap();
       let started = Instant::now();
       let result = super::get(
          &format!("http://{address}/slow"),
-         Duration::from_millis(150),
+         Duration::from_secs(2),
          1024,
          |_| Ok(()),
       );
       let elapsed = started.elapsed();
       let _ = release_tx.send(());
       assert!(result.is_err(), "slow response unexpectedly succeeded");
+      // The body only arrives when the server's eight-second wait expires,
+      // so anything near that wait is a late error rather than the deadline.
       assert!(
-         elapsed < Duration::from_millis(750),
+         elapsed < Duration::from_secs(5),
          "request exceeded its overall deadline: {elapsed:?}"
+      );
+      server.join().unwrap();
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn a_trickling_header_cannot_outlive_the_overall_deadline() {
+      use std::{
+         io::{Read, Write},
+         net::TcpListener,
+         sync::mpsc,
+         thread,
+         time::{Duration, Instant},
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let address = listener.local_addr().unwrap();
+      let (release_tx, release_rx) = mpsc::channel();
+      let server = thread::spawn(move || {
+         let (mut stream, _) = listener.accept().unwrap();
+         let mut request = [0u8; 1024];
+         let _ = stream.read(&mut request);
+         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+         let _ = stream.flush();
+         // Keep sending header fields, but never the blank line that ends
+         // the block. Each field arrives well inside the receive timeout.
+         for _ in 0..40 {
+            if release_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
+               break;
+            }
+            let _ = stream.write_all(b"X-Pad: x\r\n");
+            let _ = stream.flush();
+         }
+         let _ = stream.write_all(b"\r\nx");
+      });
+
+      let started = Instant::now();
+      let result = super::get(
+         &format!("http://{address}/trickle"),
+         Duration::from_secs(2),
+         1024,
+         |_| Ok(()),
+      );
+      let elapsed = started.elapsed();
+      let _ = release_tx.send(());
+      assert!(result.is_err(), "a trickling header unexpectedly succeeded");
+      // The header block only completes after the server's eight-second
+      // wait, so anything near that wait is a late error, not the deadline.
+      assert!(
+         elapsed < Duration::from_secs(5),
+         "the header wait outlived the deadline: {elapsed:?}"
       );
       server.join().unwrap();
    }
