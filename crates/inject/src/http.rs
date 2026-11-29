@@ -200,15 +200,33 @@ impl<'url> Target<'url> {
       if authority.is_empty() || authority.contains(['?', '#', '@']) {
          misstep::bail!("{url} has no plain host");
       }
-      let (host, port) = match authority.rsplit_once(':') {
-         Some((host, port)) => (host, port.parse::<u16>().context("the URL's port")?),
-         None => (authority, if secure { 443 } else { 80 }),
+      // Bracketed IPv6 must be split at ']' before looking for a port:
+      // its address itself contains colons.
+      let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
+         let Some(close) = bracketed.find(']') else {
+            misstep::bail!("{url} has an invalid bracketed IPv6 host");
+         };
+         let host = &bracketed[..close];
+         let suffix = &bracketed[close + 1..];
+         let port = if suffix.is_empty() {
+            if secure { 443 } else { 80 }
+         } else if let Some(port) = suffix.strip_prefix(':') {
+            port.parse::<u16>().context("the URL's port")?
+         } else {
+            misstep::bail!("{url} has an invalid authority suffix");
+         };
+         (host, port)
+      } else {
+         match authority.rsplit_once(':') {
+            Some((host, port)) => {
+               if host.contains(':') {
+                  misstep::bail!("{url} has an unbracketed IPv6 host");
+               }
+               (host, port.parse::<u16>().context("the URL's port")?)
+            },
+            None => (authority, if secure { 443 } else { 80 }),
+         }
       };
-      // An IPv6 literal is bracketed in a URL, and WinHTTP wants it bare.
-      let host = host
-         .strip_prefix('[')
-         .and_then(|host| host.strip_suffix(']'))
-         .unwrap_or(host);
       if host.is_empty() {
          misstep::bail!("{url} has no host");
       }
@@ -380,6 +398,10 @@ mod tests {
 
       let v6 = Target::parse("https://[::1]:8443/x").unwrap();
       assert_eq!((v6.host, v6.port), ("::1", 8443));
+
+      let bare_v6 = Target::parse("https://[::1]/version.json").unwrap();
+      assert_eq!((bare_v6.host, bare_v6.port), ("::1", 443));
+      assert_eq!(bare_v6.path, "/version.json");
    }
 
    #[test]
@@ -390,6 +412,8 @@ mod tests {
          "https://assets.sunbird.tools?x=1",
          "https://user@assets.sunbird.tools/version.json",
          "https://[]/x",
+         "https://[::1]junk/x",
+         "https://2001:db8::1/x",
       ] {
          assert!(Target::parse(bad).is_err(), "{bad}");
       }
