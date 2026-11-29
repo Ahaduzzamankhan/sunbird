@@ -10,6 +10,7 @@ use std::{
       BufWriter,
       Write as _,
    },
+   mem::size_of,
    path::Path,
    ptr,
    slice,
@@ -33,7 +34,7 @@ const FLAG_ASYNC: u32 = 0x1000_0000;
 const QUERY_STATUS_CODE_NUMBER: u32 = 0x13 | 0x2000_0000;
 const OPTION_IPV6_FAST_FALLBACK: u32 = 140;
 const CALLBACK_SEND_COMPLETE: u32 = 0x0040_0000;
-const CALLBACK_REQUEST_SENT: u32 = 0x0000_0020;
+const OPTION_CONTEXT_VALUE: u32 = 45;
 const CALLBACK_HEADERS_AVAILABLE: u32 = 0x0002_0000;
 const CALLBACK_READ_COMPLETE: u32 = 0x0008_0000;
 const CALLBACK_REQUEST_ERROR: u32 = 0x0020_0000;
@@ -197,7 +198,7 @@ struct CallbackState {
 }
 
 struct CallbackInner {
-   completed: bool,
+   completed: u32,
    error: Option<u32>,
    read: usize,
    last: u32,
@@ -212,7 +213,7 @@ impl CallbackState {
    fn new() -> Self {
       Self {
          inner: Mutex::new(CallbackInner {
-            completed: false,
+            completed: 0,
             error: None,
             read: 0,
             last: 0,
@@ -225,13 +226,14 @@ impl CallbackState {
 
    fn wait(
       &self,
+      expected: u32,
       deadline: Instant,
       limit: Duration,
       url: &str,
       what: &str,
    ) -> misstep::Result<()> {
       let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-      while !inner.completed {
+      while inner.completed != expected && inner.error.is_none() {
          let left = deadline.saturating_duration_since(Instant::now());
          if left.is_zero() {
             misstep::bail!(
@@ -247,7 +249,7 @@ impl CallbackState {
             .unwrap_or_else(PoisonError::into_inner);
          inner = next;
       }
-      inner.completed = false;
+      inner.completed = 0;
       if let Some(code) = inner.error.take() {
          misstep::bail!("{url}: {what} failed with WinHTTP error {code}");
       }
@@ -263,6 +265,30 @@ impl CallbackState {
       }
       Ok(())
    }
+}
+
+fn note_status(state: &CallbackState, status: u32, info: *mut c_void, len: u32) {
+   let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+   inner.last = status;
+   inner.count += 1;
+   match status {
+      CALLBACK_SEND_COMPLETE | CALLBACK_HEADERS_AVAILABLE | CALLBACK_READ_COMPLETE => {
+         if status == CALLBACK_READ_COMPLETE {
+            // READ_COMPLETE reports the byte count in `len`; the bytes are
+            // already in the buffer handed to WinHttpReadData.
+            inner.read = len as usize;
+         }
+         inner.completed = status;
+      },
+      CALLBACK_REQUEST_ERROR => {
+         // SAFETY: REQUEST_ERROR supplies an `AsyncResult` in `info`.
+         let result = unsafe { &*info.cast::<AsyncResult>() };
+         inner.error = Some(result.error);
+      },
+      _ => {},
+   }
+   drop(inner);
+   state.done.notify_all();
 }
 
 unsafe extern "system" fn on_status(
@@ -281,31 +307,7 @@ unsafe extern "system" fn on_status(
    unsafe { Arc::increment_strong_count(context as *const CallbackState) };
    // SAFETY: the increment above gives this callback its own reference.
    let state = unsafe { Arc::from_raw(context as *const CallbackState) };
-   let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
-   inner.last = status;
-   inner.count += 1;
-   match status {
-      CALLBACK_SEND_COMPLETE
-      | CALLBACK_REQUEST_SENT
-      | CALLBACK_HEADERS_AVAILABLE
-      | CALLBACK_READ_COMPLETE => {
-         if status == CALLBACK_READ_COMPLETE {
-            // READ_COMPLETE reports the byte count in `len`; the bytes are
-            // already in the buffer handed to WinHttpReadData.
-            inner.read = len as usize;
-         }
-         inner.completed = true;
-      },
-      CALLBACK_REQUEST_ERROR => {
-         // SAFETY: REQUEST_ERROR supplies an `AsyncResult` in `info`.
-         let result = unsafe { &*info.cast::<AsyncResult>() };
-         inner.error = Some(result.error);
-         inner.completed = true;
-      },
-      _ => {},
-   }
-   drop(inner);
-   state.done.notify_all();
+   note_status(&state, status, info, len);
    if status == CALLBACK_HANDLE_CLOSING {
       // SAFETY: release the reference the request held for its callbacks.
       // No callback follows HANDLE_CLOSING.
@@ -486,6 +488,27 @@ fn get(
       request: raw_request,
       state,
    };
+   // Completion callbacks use the handle's context value, so set it on the
+   // request as well as passing it to WinHttpSendRequest.
+   // SAFETY: a live request and a buffer holding one DWORD_PTR.
+   check(
+      unsafe {
+         WinHttpSetOption(
+            guard.request,
+            OPTION_CONTEXT_VALUE,
+            (&raw const context).cast(),
+            size_of::<usize>() as u32,
+         )
+      },
+      "WinHttpSetOption",
+   )?;
+   // SAFETY: a live request and a callback with the documented signature.
+   if unsafe {
+      WinHttpSetStatusCallback(guard.request, Some(on_status), CALLBACK_ALL_NOTIFICATIONS, 0)
+   } == usize::MAX
+   {
+      misstep::bail!("WinHttpSetStatusCallback: {}", last_error());
+   }
    // SAFETY: a live request, no headers or body, and a live callback context.
    check(
       unsafe {
@@ -501,13 +524,13 @@ fn get(
       },
       "WinHttpSendRequest",
    )?;
-   guard.state.wait(deadline, limit, url, "WinHttpSendRequest")?;
+   guard.state.wait(CALLBACK_SEND_COMPLETE, deadline, limit, url, "WinHttpSendRequest")?;
    // SAFETY: the request was sent.
    check(
       unsafe { WinHttpReceiveResponse(guard.request, ptr::null_mut()) },
       "WinHttpReceiveResponse",
    )?;
-   guard.state.wait(deadline, limit, url, "WinHttpReceiveResponse")?;
+   guard.state.wait(CALLBACK_HEADERS_AVAILABLE, deadline, limit, url, "WinHttpReceiveResponse")?;
 
    let mut status = 0u32;
    let mut len = 4u32;
@@ -547,7 +570,7 @@ fn get(
          },
          "WinHttpReadData",
       )?;
-      state.wait(deadline, limit, url, "WinHttpReadData")?;
+      state.wait(CALLBACK_READ_COMPLETE, deadline, limit, url, "WinHttpReadData")?;
       let read = state
          .inner
          .lock()
@@ -570,6 +593,54 @@ fn get(
 #[cfg(test)]
 mod tests {
    use super::Target;
+
+   #[cfg(windows)]
+   #[test]
+   fn only_expected_completions_release_a_wait() {
+      use std::ptr;
+
+      use super::{
+         note_status,
+         AsyncResult,
+         CallbackState,
+         CALLBACK_HEADERS_AVAILABLE,
+         CALLBACK_READ_COMPLETE,
+         CALLBACK_REQUEST_ERROR,
+         CALLBACK_SEND_COMPLETE,
+      };
+
+      let state = CallbackState::new();
+      // REQUEST_SENT is a notification, not a completion. Starting the
+      // response on it would race the send completion required by WinHTTP.
+      note_status(&state, 0x20, ptr::null_mut(), 0);
+      assert_eq!(state.inner.lock().unwrap().completed, 0);
+      note_status(&state, CALLBACK_SEND_COMPLETE, ptr::null_mut(), 0);
+      assert_eq!(state.inner.lock().unwrap().completed, CALLBACK_SEND_COMPLETE);
+      // Each wait names its own completion, so a later send completion cannot
+      // stand in for the header completion.
+      note_status(&state, CALLBACK_HEADERS_AVAILABLE, ptr::null_mut(), 0);
+      assert_eq!(
+         state.inner.lock().unwrap().completed,
+         CALLBACK_HEADERS_AVAILABLE
+      );
+      note_status(&state, CALLBACK_READ_COMPLETE, ptr::null_mut(), 9);
+      {
+         let inner = state.inner.lock().unwrap();
+         assert_eq!(inner.completed, CALLBACK_READ_COMPLETE);
+         assert_eq!(inner.read, 9);
+      }
+      let mut failure = AsyncResult {
+         result: 3,
+         error: 12002,
+      };
+      note_status(
+         &state,
+         CALLBACK_REQUEST_ERROR,
+         (&raw mut failure).cast(),
+         0,
+      );
+      assert_eq!(state.inner.lock().unwrap().error, Some(12002));
+   }
 
    #[test]
    fn parses_the_urls_the_launcher_fetches() {
