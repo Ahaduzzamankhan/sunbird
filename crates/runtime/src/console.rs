@@ -210,6 +210,10 @@ mod tests {
       scrub,
    };
 
+   // These tests mutate process-global redaction state; keep each complete
+   // test (including benchmark loops) isolated from the other.
+   static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
    /// What [`scrub`] did before it skipped the lock when nothing is redacted,
    /// so the benchmark below measures that change and nothing else.
    fn scrub_locked(mut line: String) -> String {
@@ -227,6 +231,7 @@ mod tests {
 
    #[test]
    fn redacts_only_after_a_secret_is_set() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       super::redact(std::iter::empty());
       assert_eq!(scrub("token abc".to_owned()), "token abc");
       super::redact(["hunter2".to_owned()]);
@@ -240,6 +245,7 @@ mod tests {
    /// the lock skipped against one that always takes it.
    #[test]
    fn bench_scrub_without_secrets() {
+      let _guard = TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
       const LINES: usize = 200_000;
       if std::env::var_os("SUNBIRD_BENCH").is_none() {
          return;
