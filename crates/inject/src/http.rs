@@ -33,6 +33,7 @@ const FLAG_ASYNC: u32 = 0x1000_0000;
 const QUERY_STATUS_CODE_NUMBER: u32 = 0x13 | 0x2000_0000;
 const OPTION_IPV6_FAST_FALLBACK: u32 = 140;
 const CALLBACK_SEND_COMPLETE: u32 = 0x0040_0000;
+const CALLBACK_REQUEST_SENT: u32 = 0x0000_0020;
 const CALLBACK_HEADERS_AVAILABLE: u32 = 0x0002_0000;
 const CALLBACK_READ_COMPLETE: u32 = 0x0008_0000;
 const CALLBACK_REQUEST_ERROR: u32 = 0x0020_0000;
@@ -199,6 +200,8 @@ struct CallbackInner {
    completed: bool,
    error: Option<u32>,
    read: usize,
+   last: u32,
+   count: u32,
 }
 
 // SAFETY: WinHTTP writes `buffer` before the callback publishes `completed`
@@ -212,6 +215,8 @@ impl CallbackState {
             completed: false,
             error: None,
             read: 0,
+            last: 0,
+            count: 0,
          }),
          done: Condvar::new(),
          buffer: UnsafeCell::new(vec![0; READ_CHUNK].into_boxed_slice()),
@@ -229,7 +234,12 @@ impl CallbackState {
       while !inner.completed {
          let left = deadline.saturating_duration_since(Instant::now());
          if left.is_zero() {
-            misstep::bail!("{url} took over {} s in {what}", limit.as_secs());
+            misstep::bail!(
+               "{url} took over {} s in {what} (last {:#x}, {} callbacks)",
+               limit.as_secs(),
+               inner.last,
+               inner.count
+            );
          }
          let (next, _) = self
             .done
@@ -241,11 +251,15 @@ impl CallbackState {
       if let Some(code) = inner.error.take() {
          misstep::bail!("{url}: {what} failed with WinHTTP error {code}");
       }
+      let (last, count) = (inner.last, inner.count);
       drop(inner);
       // A completion can land just before the deadline; never start the next
       // phase on a request whose budget has already expired.
       if Instant::now() >= deadline {
-         misstep::bail!("{url} took over {} s in {what}", limit.as_secs());
+         misstep::bail!(
+            "{url} took over {} s in {what} (last {last:#x}, {count} callbacks)",
+            limit.as_secs()
+         );
       }
       Ok(())
    }
@@ -267,33 +281,36 @@ unsafe extern "system" fn on_status(
    unsafe { Arc::increment_strong_count(context as *const CallbackState) };
    // SAFETY: the increment above gives this callback its own reference.
    let state = unsafe { Arc::from_raw(context as *const CallbackState) };
+   let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+   inner.last = status;
+   inner.count += 1;
    match status {
-      CALLBACK_SEND_COMPLETE | CALLBACK_HEADERS_AVAILABLE | CALLBACK_READ_COMPLETE => {
-         let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
+      CALLBACK_SEND_COMPLETE
+      | CALLBACK_REQUEST_SENT
+      | CALLBACK_HEADERS_AVAILABLE
+      | CALLBACK_READ_COMPLETE => {
          if status == CALLBACK_READ_COMPLETE {
             // READ_COMPLETE reports the byte count in `len`; the bytes are
             // already in the buffer handed to WinHttpReadData.
             inner.read = len as usize;
          }
          inner.completed = true;
-         drop(inner);
-         state.done.notify_all();
       },
       CALLBACK_REQUEST_ERROR => {
          // SAFETY: REQUEST_ERROR supplies an `AsyncResult` in `info`.
          let result = unsafe { &*info.cast::<AsyncResult>() };
-         let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
          inner.error = Some(result.error);
          inner.completed = true;
-         drop(inner);
-         state.done.notify_all();
       },
-      CALLBACK_HANDLE_CLOSING => {
-         // SAFETY: release the reference the request held for its callbacks.
-         // No callback follows HANDLE_CLOSING.
-         unsafe { drop(Arc::from_raw(context as *const CallbackState)) };
-      },
+      CALLBACK_HANDLE_CLOSING => {},
       _ => {},
+   }
+   drop(inner);
+   state.done.notify_all();
+   if status == CALLBACK_HANDLE_CLOSING {
+      // SAFETY: release the reference the request held for its callbacks.
+      // No callback follows HANDLE_CLOSING.
+      unsafe { drop(Arc::from_raw(context as *const CallbackState)) };
    }
 }
 
