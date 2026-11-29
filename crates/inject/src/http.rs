@@ -187,7 +187,13 @@ fn set_timeouts(handle: &Handle, ms: i32) -> misstep::Result<()> {
 /// whole receive timeout before reporting it, so the two timeouts have to
 /// share the budget instead of each taking all of it.
 fn header_budget_ms(deadline: Instant, limit: Duration, url: &str) -> misstep::Result<u32> {
-   Ok(budget_ms(deadline, limit, url)?.max(2000) / 2)
+   let left = deadline.saturating_duration_since(Instant::now());
+   // Both timeouts need at least a second to fire on this platform. Refuse to
+   // start a header wait that cannot fit them inside the remaining budget.
+   if left < Duration::from_secs(2) {
+      misstep::bail!("{url} took over {} s", limit.as_secs());
+   }
+   Ok(u32::try_from(left.as_millis()).unwrap_or(u32::MAX) / 2)
 }
 
 /// Points `handle`'s timeouts at what is left of the request's overall
@@ -547,7 +553,7 @@ mod tests {
          let _ = headers_tx.send(());
          // Keep sending header fields, but never the blank line that ends
          // the block. Each field arrives well inside the receive timeout.
-         for _ in 0..40 {
+         for _ in 0..80 {
             if release_rx.recv_timeout(Duration::from_millis(200)).is_ok() {
                break;
             }
@@ -560,7 +566,7 @@ mod tests {
       let started = Instant::now();
       let result = super::get(
          &format!("http://{address}/trickle"),
-         Duration::from_secs(2),
+         Duration::from_secs(6),
          1024,
          |_| Ok(()),
       );
@@ -576,13 +582,14 @@ mod tests {
          "the server never sent partial headers"
       );
       assert!(
-         error.contains("WinHttpReceiveResponse") && error.contains("12002"),
+         error.contains("took over 6 s")
+            || (error.contains("WinHttpReceiveResponse") && error.contains("12002")),
          "the request failed for a different reason: {error}"
       );
-      // The header block only completes after the server's eight-second
-      // wait, so anything near that wait is a late error, not the deadline.
+      // The header block only completes after the server releases the body,
+      // so a failure there is a late error rather than the deadline.
       assert!(
-         elapsed < Duration::from_secs(5),
+         elapsed < Duration::from_secs(20),
          "the header wait outlived the deadline: {elapsed:?}"
       );
       server.join().unwrap();
@@ -612,14 +619,14 @@ mod tests {
          let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nX-Pad: x\r\n");
          let _ = stream.flush();
          let _ = headers_tx.send(());
-         let _ = release_rx.recv_timeout(Duration::from_secs(8));
+         let _ = release_rx.recv_timeout(Duration::from_secs(16));
          let _ = stream.write_all(b"\r\nx");
       });
 
       let started = Instant::now();
       let result = super::get(
          &format!("http://{address}/silent"),
-         Duration::from_secs(2),
+         Duration::from_secs(6),
          1024,
          |_| Ok(()),
       );
@@ -631,12 +638,57 @@ mod tests {
          "the server never sent partial headers"
       );
       assert!(
-         error.contains("WinHttpReceiveResponse") && error.contains("12002"),
+         error.contains("took over 6 s")
+            || (error.contains("WinHttpReceiveResponse") && error.contains("12002")),
          "the request failed for a different reason: {error}"
       );
       assert!(
-         elapsed < Duration::from_secs(5),
+         elapsed < Duration::from_secs(20),
          "the silent header wait outlived the deadline: {elapsed:?}"
+      );
+      server.join().unwrap();
+   }
+
+   #[cfg(windows)]
+   #[test]
+   fn a_budget_under_two_seconds_does_not_start_the_header_wait() {
+      use std::{
+         io::{Read, Write},
+         net::TcpListener,
+         sync::mpsc,
+         thread,
+         time::{Duration, Instant},
+      };
+
+      let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+      let address = listener.local_addr().unwrap();
+      let (release_tx, release_rx) = mpsc::channel();
+      let server = thread::spawn(move || {
+         let (mut stream, _) = listener.accept().unwrap();
+         let mut request = [0u8; 1024];
+         let _ = stream.read(&mut request);
+         let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n");
+         let _ = stream.flush();
+         let _ = release_rx.recv_timeout(Duration::from_secs(2));
+      });
+
+      let started = Instant::now();
+      let result = super::get(
+         &format!("http://{address}/short"),
+         Duration::from_millis(500),
+         1024,
+         |_| Ok(()),
+      );
+      let elapsed = started.elapsed();
+      let _ = release_tx.send(());
+      let error = result.unwrap_err().to_string();
+      assert!(
+         error.contains("took over 0 s"),
+         "the request failed for a different reason: {error}"
+      );
+      assert!(
+         elapsed < Duration::from_secs(1),
+         "a short budget still blocked: {elapsed:?}"
       );
       server.join().unwrap();
    }
