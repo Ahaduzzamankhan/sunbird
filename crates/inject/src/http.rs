@@ -442,7 +442,7 @@ mod tests {
          let mut request = [0u8; 1024];
          let _ = stream.read(&mut request);
          let _ = stream.write_all(
-            b"HTTP/1.1 200 OK\\r\\nContent-Length: 1\\r\\nConnection: close\\r\\n\\r\\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\nConnection: close\r\n\r\n",
          );
          let _ = stream.flush();
          thread::sleep(Duration::from_millis(400));
