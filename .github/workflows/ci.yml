@@ -70,6 +70,13 @@ jobs:
         env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo +stable-x86_64-pc-windows-msvc build --locked --release -p phoenix-loader -p phoenix-inject
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64-ci
+          path: |
+            target/release/phoenix.dll
+            target/release/phoenix-inject.exe
+          if-no-files-found: error
 
   actions:
     name: Actions Lint

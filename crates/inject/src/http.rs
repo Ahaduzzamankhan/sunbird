@@ -41,6 +41,8 @@ const CALLBACK_REQUEST_ERROR: u32 = 0x0020_0000;
 const CALLBACK_HANDLE_CLOSING: u32 = 0x0000_0800;
 const CALLBACK_ALL_NOTIFICATIONS: u32 = 0xffff_ffff;
 const READ_CHUNK: usize = 64 << 10;
+/// How many callback statuses a deadline error reports.
+const RECENT: usize = 8;
 /// `version.json` is a few KiB; anything near this is not it.
 const TEXT_LIMIT: usize = 4 << 20;
 /// A loader is a couple of MB, and the launcher writes what it gets to disk.
@@ -198,25 +200,27 @@ struct CallbackState {
 }
 
 struct CallbackInner {
-   completed: u32,
+   /// Completions received and not yet consumed by their phase, as a bitmask.
+   seen: u32,
    error: Option<u32>,
    read: usize,
-   last: u32,
-   count: u32,
+   /// The last few notifications, oldest first, for deadline errors.
+   recent: [u32; RECENT],
+   count: usize,
 }
 
-// SAFETY: WinHTTP writes `buffer` before the callback publishes `completed`
-// under `inner`, and `get` reads it only after acquiring `inner`.
+// SAFETY: WinHTTP writes `buffer` before the callback publishes `seen` under
+// `inner`, and `get` reads it only after acquiring `inner`.
 unsafe impl Sync for CallbackState {}
 
 impl CallbackState {
    fn new() -> Self {
       Self {
          inner: Mutex::new(CallbackInner {
-            completed: 0,
+            seen: 0,
             error: None,
             read: 0,
-            last: 0,
+            recent: [0; RECENT],
             count: 0,
          }),
          done: Condvar::new(),
@@ -233,14 +237,13 @@ impl CallbackState {
       what: &str,
    ) -> misstep::Result<()> {
       let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-      while inner.completed != expected && inner.error.is_none() {
+      while inner.seen & expected == 0 && inner.error.is_none() {
          let left = deadline.saturating_duration_since(Instant::now());
          if left.is_zero() {
             misstep::bail!(
-               "{url} took over {} s in {what} (last {:#x}, {} callbacks)",
+               "{url} took over {} s in {what} (callbacks: {})",
                limit.as_secs(),
-               inner.last,
-               inner.count
+               history(&inner)
             );
          }
          let (next, _) = self
@@ -249,17 +252,19 @@ impl CallbackState {
             .unwrap_or_else(PoisonError::into_inner);
          inner = next;
       }
-      inner.completed = 0;
+      // Consume only the completion this phase was waiting for: notifications
+      // can arrive in any order, so a later one must not hide it.
+      inner.seen &= !expected;
       if let Some(code) = inner.error.take() {
          misstep::bail!("{url}: {what} failed with WinHTTP error {code}");
       }
-      let (last, count) = (inner.last, inner.count);
+      let callbacks = history(&inner);
       drop(inner);
       // A completion can land just before the deadline; never start the next
       // phase on a request whose budget has already expired.
       if Instant::now() >= deadline {
          misstep::bail!(
-            "{url} took over {} s in {what} (last {last:#x}, {count} callbacks)",
+            "{url} took over {} s in {what} (callbacks: {callbacks})",
             limit.as_secs()
          );
       }
@@ -267,9 +272,23 @@ impl CallbackState {
    }
 }
 
+/// The last [`RECENT`] notifications, oldest first, as hex.
+fn history(inner: &CallbackInner) -> String {
+   let len = inner.count.min(RECENT);
+   if len == 0 {
+      return "none".to_owned();
+   }
+   let start = inner.count - len;
+   (0..len)
+      .map(|i| format!("{:#x}", inner.recent[(start + i) % RECENT]))
+      .collect::<Vec<_>>()
+      .join(" ")
+}
+
 fn note_status(state: &CallbackState, status: u32, info: *mut c_void, len: u32) {
    let mut inner = state.inner.lock().unwrap_or_else(PoisonError::into_inner);
-   inner.last = status;
+   let slot = inner.count % RECENT;
+   inner.recent[slot] = status;
    inner.count += 1;
    match status {
       CALLBACK_SEND_COMPLETE | CALLBACK_HEADERS_AVAILABLE | CALLBACK_READ_COMPLETE => {
@@ -278,7 +297,7 @@ fn note_status(state: &CallbackState, status: u32, info: *mut c_void, len: u32) 
             // already in the buffer handed to WinHttpReadData.
             inner.read = len as usize;
          }
-         inner.completed = status;
+         inner.seen |= status;
       },
       CALLBACK_REQUEST_ERROR => {
          // SAFETY: REQUEST_ERROR supplies an `AsyncResult` in `info`.
@@ -524,7 +543,9 @@ fn get(
       },
       "WinHttpSendRequest",
    )?;
-   guard.state.wait(CALLBACK_SEND_COMPLETE, deadline, limit, url, "WinHttpSendRequest")?;
+   guard
+      .state
+      .wait(CALLBACK_SEND_COMPLETE, deadline, limit, url, "WinHttpSendRequest")?;
    // SAFETY: the request was sent.
    check(
       unsafe { WinHttpReceiveResponse(guard.request, ptr::null_mut()) },
@@ -613,20 +634,27 @@ mod tests {
       // REQUEST_SENT is a notification, not a completion. Starting the
       // response on it would race the send completion required by WinHTTP.
       note_status(&state, 0x20, ptr::null_mut(), 0);
-      assert_eq!(state.inner.lock().unwrap().completed, 0);
+      assert_eq!(state.inner.lock().unwrap().seen, 0);
       note_status(&state, CALLBACK_SEND_COMPLETE, ptr::null_mut(), 0);
-      assert_eq!(state.inner.lock().unwrap().completed, CALLBACK_SEND_COMPLETE);
-      // Each wait names its own completion, so a later send completion cannot
-      // stand in for the header completion.
+      assert_eq!(state.inner.lock().unwrap().seen, CALLBACK_SEND_COMPLETE);
+      // A notification that lands after the completion must not hide it; the
+      // send phase still has its completion to consume.
+      note_status(&state, 0x20, ptr::null_mut(), 0);
+      assert_eq!(state.inner.lock().unwrap().seen, CALLBACK_SEND_COMPLETE);
+      // Each phase names its own completion, so a send completion cannot stand
+      // in for the header completion.
       note_status(&state, CALLBACK_HEADERS_AVAILABLE, ptr::null_mut(), 0);
       assert_eq!(
-         state.inner.lock().unwrap().completed,
-         CALLBACK_HEADERS_AVAILABLE
+         state.inner.lock().unwrap().seen,
+         CALLBACK_SEND_COMPLETE | CALLBACK_HEADERS_AVAILABLE
       );
       note_status(&state, CALLBACK_READ_COMPLETE, ptr::null_mut(), 9);
       {
          let inner = state.inner.lock().unwrap();
-         assert_eq!(inner.completed, CALLBACK_READ_COMPLETE);
+         assert_eq!(
+            inner.seen,
+            CALLBACK_SEND_COMPLETE | CALLBACK_HEADERS_AVAILABLE | CALLBACK_READ_COMPLETE
+         );
          assert_eq!(inner.read, 9);
       }
       let mut failure = AsyncResult {
@@ -774,8 +802,11 @@ mod tests {
          headers_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
          "the server never sent partial headers"
       );
+      // Windows can withhold SENDREQUEST_COMPLETE until the response begins,
+      // so a server that stalls its headers can expire the budget in the send
+      // wait instead of the header wait; either way it must be the deadline.
       assert!(
-         error.contains("took over 6 s in WinHttpReceiveResponse"),
+         error.contains("took over 6 s in WinHttp"),
          "the request failed for a different reason: {error}"
       );
       assert!(
@@ -827,8 +858,11 @@ mod tests {
          headers_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
          "the server never sent partial headers"
       );
+      // Windows can withhold SENDREQUEST_COMPLETE until the response begins,
+      // so a server that stalls its headers can expire the budget in the send
+      // wait instead of the header wait; either way it must be the deadline.
       assert!(
-         error.contains("took over 6 s in WinHttpReceiveResponse"),
+         error.contains("took over 6 s in WinHttp"),
          "the request failed for a different reason: {error}"
       );
       assert!(
