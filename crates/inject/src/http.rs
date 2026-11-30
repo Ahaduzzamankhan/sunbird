@@ -497,7 +497,7 @@ fn get(
             guard.request,
             OPTION_CONTEXT_VALUE,
             (&raw const context).cast(),
-            size_of::<usize>() as u32,
+            u32::try_from(size_of::<usize>()).unwrap_or(u32::MAX),
          )
       },
       "WinHttpSetOption",
