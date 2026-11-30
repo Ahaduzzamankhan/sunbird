@@ -2820,62 +2820,6 @@ pub fn modal(image: &Image<'_>, div_into_any: usize, div: &DivLayout) -> Found<M
    })
 }
 
-/// GPUI's Wayland frame scheduling, which [`wayland_frame`] locates.
-///
-/// Each `WaylandWindow` is `{state, callbacks, status, ping, requested}`:
-/// `status` an `Rc<Cell<u8>>` (7 idle, 5 requested, 1 in flight, 2 again),
-/// `ping` the calloop `Ping` whose callback calls [`Self::frame`] on every
-/// requested window, and `requested` an `Rc<Cell<Option<Instant>>>`.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct WaylandFrame {
-   /// `WaylandWindowStatePtr::frame(&window, requested, force)`, which hands
-   /// the window's `request_frame` callback `state + force_render` as its
-   /// `force_render`.
-   pub frame:        usize,
-   pub force_render: usize,
-   /// calloop's `Ping::ping(&ping)`, safe from any thread.
-   pub ping:         usize,
-}
-
-/// Locates [`WaylandFrame`] from `frame`'s start and the `request_frame` that
-/// moves `status` from idle to requested and pings, on System V builds.
-///
-/// `frame` loads `force_render` with the first `movzx r8d, byte [state +
-/// disp32]`, whose state register changed from r13 to r12 after build 2233.
-pub fn wayland_frame(image: &Image<'_>) -> Found<WaylandFrame> {
-   const FRAME: Pattern = Pattern::new(
-      "55 41 57 41 56 41 55 41 54 53 48 81 EC ?? ?? ?? ?? 48 8B 6F 10 C6 45 10 01 4C 8B",
-   );
-   /// `status` at +0x10, idle 7 to requested 5, `requested` at +0x20 set to
-   /// `Instant::now()`, then a tail call to `Ping::ping(&self.ping)` at +0x18.
-   const REQUEST: Pattern = Pattern::new(
-      "48 8B 47 10 0F B6 48 10 83 F9 07 74 ?? 83 F9 01 75 ?? C6 40 10 02 48 83 C4 08 5B 41 5E C3 \
-       C6 40 10 05 4C 8B 77 20 48 89 FB FF 15 ?? ?? ?? ?? 49 89 46 10 41 89 56 18 48 83 C3 18 48 \
-       89 DF 48 83 C4 08 5B 41 5E FF 25",
-   );
-   const REQUEST_LEN: usize = 71;
-   let frame = one("Wayland frame", &image.scan(FRAME))?;
-   let force_render = image
-      .read(frame, 0x80)
-      .and_then(|code| {
-         phoenix_hook::x86::disasm(code, frame, 24)
-            .into_iter()
-            .find(|line| line.text.starts_with("movzx r8d,byte ptr ["))
-      })
-      .and_then(|line| imm32(image, line.addr + line.len - 4))
-      .ok_or("Wayland frame force_render did not decode")?;
-   let request = one("Wayland request_frame", &image.scan(REQUEST))?;
-   let ping = rel32_target(image, request + REQUEST_LEN)
-      .and_then(|slot| image.read_usize(slot))
-      .filter(|&ping| image.is_code(ping))
-      .ok_or("Wayland request_frame ping did not decode")?;
-   Ok(WaylandFrame {
-      frame,
-      force_render,
-      ping,
-   })
-}
-
 /// The branch that skips looking up `vapostproc` for a clip pipeline, and the
 /// bytes that make it unconditional.
 #[derive(Clone, Copy, Debug)]
@@ -2926,35 +2870,6 @@ pub fn va_scaler_lookup(image: &Image<'_>) -> Found<VaScalerSkip> {
       })
       .collect::<Vec<_>>();
    one("VA scaler lookup", &skips)
-}
-
-/// GPUI's `LinuxPlatform::primary_display` and `displays`, the slot before
-/// it in the `Platform` vtable.
-#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub struct LinuxPrimaryDisplay {
-   pub primary_display: usize,
-   pub displays:        usize,
-}
-
-pub fn linux_primary_display(image: &Image<'_>) -> Found<LinuxPrimaryDisplay> {
-   const PRIMARY: Pattern = Pattern::new(
-      "41 57 41 56 53 48 83 EC ?? 48 B8 FF FF FF FF FF FF FF 7F 48 8B 4F ?? 48 39 C1 0F 83 ?? ?? \
-       ?? ?? 48 89 FB 48 8D 51 01 48 89 57 ?? 83 7F ?? 02 0F 85",
-   );
-   let primary_display = one("Linux primary_display", &image.scan(PRIMARY))?;
-   let code_at = |slot: usize| image.read_usize(slot).filter(|&func| image.is_code(func));
-   // Skips the `.rela.dyn` addend `sigscan` also sees.
-   let slots: Vec<usize> = image
-      .pointers_to(primary_display)
-      .into_iter()
-      .filter(|&slot| slot >= 8 && code_at(slot - 8).is_some() && code_at(slot + 8).is_some())
-      .collect();
-   let slot = one("Linux primary_display vtable slot", &slots)?;
-   let displays = code_at(slot - 8).ok_or("Linux displays vtable slot did not decode")?;
-   Ok(LinuxPrimaryDisplay {
-      primary_display,
-      displays,
-   })
 }
 
 /// GPUI's `Zed::Window` `WndProc` checks `wParam == *(rc + disp32)` for

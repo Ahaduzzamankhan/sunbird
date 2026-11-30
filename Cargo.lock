@@ -598,6 +598,7 @@ dependencies = [
  "phoenix-sigs",
  "phoenix-wire",
  "rsa",
+ "serde",
  "serde_json",
  "sha2",
 ]

@@ -10,7 +10,6 @@
 //! Phoenix's message store once per message.
 
 use std::{
-   collections::HashMap,
    ffi::c_void,
    sync::{
       LazyLock,
@@ -31,6 +30,7 @@ use crate::{
       self,
       invalidate_discord_windows,
    },
+   cache::BoundedCache,
    members::{
       HEADERS,
       MIN_SNOWFLAKE,
@@ -135,20 +135,53 @@ pub fn locate(image: &Image<'_>, ix: &crate::located::LazyIndex<'_>) -> Result<L
 }
 
 /// Message id to author id, `0` while the lookup is pending or found nothing.
-static AUTHORS: LazyLock<RwLock<HashMap<u64, u64>>> = LazyLock::new(|| RwLock::new(HashMap::new()));
+static AUTHORS: LazyLock<RwLock<BoundedCache<u64>>> =
+   LazyLock::new(|| RwLock::new(BoundedCache::new(MAX_AUTHORS)));
 static RESOLVER: OnceLock<mpsc::Sender<u64>> = OnceLock::new();
 const MAX_AUTHORS: usize = 8192;
 
+#[derive(serde::Deserialize)]
+struct Authored {
+   author: Author,
+}
+
+#[derive(serde::Deserialize)]
+struct Author {
+   id: String,
+}
+
+/// Learns the author of the row about to render `message_id` from its live
+/// JSON ([`crate::rows`]), so its header icons draw with it. A new message
+/// renders before Phoenix stores it, where [`author_of`] otherwise reads.
+pub fn rendered(message_id: u64, json: Option<&str>) {
+   if !HEADERS.active() || message_id < MIN_SNOWFLAKE {
+      return;
+   }
+   let author = json
+      .and_then(|json| serde_json::from_str::<Authored>(json).ok())
+      .and_then(|authored| authored.author.id.parse::<u64>().ok());
+   let Some(author) = author else {
+      // The store lookup, when Discord's serializer was not found.
+      let _ = author_of(message_id);
+      return;
+   };
+   if let Ok(mut map) = AUTHORS.write() {
+      map.insert(message_id, author);
+   }
+   let _ = HEADERS.lookup(author);
+}
+
 /// The author of `message_id`, queueing the store lookup when unknown.
 fn author_of(message_id: u64) -> Option<u64> {
-   if let Some(&author) = AUTHORS.read().ok()?.get(&message_id) {
+   if let Some(&author) = AUTHORS.read().ok()?.get(message_id) {
       return (author != 0).then_some(author);
    }
    let queue = AUTHORS.write().is_ok_and(|mut map| {
-      if map.len() > MAX_AUTHORS {
-         map.clear();
+      if map.contains_key(message_id) {
+         return false;
       }
-      map.insert(message_id, 0).is_none()
+      map.insert(message_id, 0);
+      true
    });
    if queue {
       let _ = resolver().send(message_id);
@@ -163,14 +196,23 @@ fn resolver() -> &'static mpsc::Sender<u64> {
          .name("sunbird-authors".to_owned())
          .spawn(move || {
             while let Ok(message_id) = rx.recv() {
+               let Some(revision) = AUTHORS.read().ok().and_then(|map| {
+                  if map.get(message_id) == Some(&0) {
+                     map.revision(message_id)
+                  } else {
+                     None
+                  }
+               }) else {
+                  continue;
+               };
                let Some(author) = crate::js::ui::cached_author(message_id) else {
                   continue;
                };
-               if let Ok(mut map) = AUTHORS.write() {
-                  map.insert(message_id, author);
-               }
+               let stored = AUTHORS
+                  .write()
+                  .is_ok_and(|mut map| map.replace_at(message_id, revision, author).is_some());
                // Queues the decorations, or redraws with ones already known.
-               if HEADERS.lookup(author).is_some() {
+               if stored && HEADERS.lookup(author).is_some() {
                   invalidate_discord_windows();
                }
             }
@@ -190,6 +232,7 @@ fn icons_for_message(message_id: u64) -> Vec<(&'static str, Option<u32>)> {
       .unwrap_or_default()
       .into_iter()
       .flat_map(|item| item.icons)
+      .map(|icon| (icon.path(), icon.color))
       .collect()
 }
 
