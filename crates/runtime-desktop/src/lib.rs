@@ -46,6 +46,7 @@ mod recovery;
 #[cfg(windows)]
 mod restart;
 mod rows;
+mod rpc;
 mod selectable;
 mod server_list;
 mod server_tooltip;
@@ -277,6 +278,14 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature,
       require,
    };
+
+   // Phoenix starts its own RPC server later in this process. Applications try
+   // discord-ipc-0 before any other endpoint, so claim it here, while the
+   // loader still runs ahead of Discord's code.
+   match phoenix_rpc::prebind() {
+      Ok(endpoint) => log::info!("rpc: reserved {endpoint}"),
+      Err(err) => log::info!("rpc: {err}, only phoenix's endpoint answers local apps"),
+   }
 
    phoenix_runtime::set_platform(&Desktop);
    let image = phoenix_runtime::target()?;
@@ -977,6 +986,9 @@ impl Platform for Desktop {
 
    fn started(&self, _first_run: bool, _plugins: &[String]) {
       let Some(state) = phoenix_runtime::state() else {
+         // Nothing will serve the prebound endpoint: give the name back rather
+         // than let an app connect and wait for a `READY` that never comes.
+         phoenix_rpc::release_prebound();
          return;
       };
       let _ = std::fs::create_dir_all(state.plugins_dir());
@@ -993,6 +1005,7 @@ impl Platform for Desktop {
          on_reload_all:    Some(Arc::new(phoenix_runtime::reload_all)),
          on_check_updates: Some(Arc::new(phoenix_runtime::update::check_now)),
       });
+      rpc::start();
       let ready_body = format!(
          "Open User Settings -> Sunbird, or press {} for DevTools",
          phoenix_ui_desktop::DEVTOOLS_SHORTCUT
