@@ -39,7 +39,7 @@ impl Client {
 
    /// Gives up on a reply after `timeout`, so a host that accepts a command and
    /// stops answering cannot hold the caller.
-   pub fn set_reply_timeout(&mut self, timeout: Duration) {
+   pub const fn set_reply_timeout(&mut self, timeout: Duration) {
       self.timeout = Some(timeout);
    }
 

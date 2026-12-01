@@ -113,7 +113,7 @@ impl Listener {
       // The socket is chmodded after bind, so a permissive umask can leave a
       // window where another user connects. Their credentials do not change
       // after the fact, so refuse them here as well.
-      let (uid, _) = connection.peer()?;
+      let (uid, _) = <Connection as super::Stream>::peer(&connection)?;
       // SAFETY: geteuid has no arguments and no failure mode.
       if uid != unsafe { libc::geteuid() } {
          return Err(io::Error::new(
