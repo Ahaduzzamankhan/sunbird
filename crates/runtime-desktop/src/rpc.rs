@@ -120,6 +120,7 @@ static ACTIVITIES: Mutex<BTreeMap<String, Value>> = Mutex::new(BTreeMap::new());
 /// `None` value is a clear, and an absent key means nothing is queued.
 static PENDING: Mutex<BTreeMap<String, Option<Value>>> = Mutex::new(BTreeMap::new());
 static WAKE: Condvar = Condvar::new();
+static WORKER: Once = Once::new();
 
 fn forward(host: &str, client_id: &str, activity: Option<Value>) {
    PENDING
@@ -128,7 +129,6 @@ fn forward(host: &str, client_id: &str, activity: Option<Value>) {
       .insert(client_id.to_owned(), activity);
    WAKE.notify_one();
 
-   static WORKER: Once = Once::new();
    let host = host.to_owned();
    WORKER.call_once(move || {
       let spawned = std::thread::Builder::new()
@@ -160,7 +160,7 @@ fn serve(host: &str) {
          let clear = activity.is_none();
          let args = serde_json::json!({
             "pid": std::process::id(),
-            "activity": activity.clone(),
+            "activity": activity,
          });
          let mut delivered = false;
          for _ in 0..2 {
