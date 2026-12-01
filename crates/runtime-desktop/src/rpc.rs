@@ -1,16 +1,9 @@
-//! Discord RPC compatibility: local applications connect to this process's
-//! `discord-ipc-{n}` endpoint, and the activity they set joins Phoenix's
-//! presence. The endpoint is only started on desktop, only on loopback local
-//! IPC, and only after Phoenix has a signed-in session to answer `READY` with.
+//! Discord RPC compatibility: local applications set an activity on this
+//! process's `discord-ipc-{n}` endpoint and it joins Phoenix's presence.
 //!
-//! Phoenix sends its presence on connect and whenever the user's status
-//! changes, so an activity set here replaces the activity list on the next
-//! such update rather than being pushed immediately.
-//!
-//! Every activity is also mirrored to Phoenix's own RPC endpoint, which is the
-//! one bound just after ours. That server updates the client's local presence
-//! and resolves asset keys to the ids its profile card draws, so the activity
-//! shows on the owner's profile and not only on other clients.
+//! Each activity is also mirrored to Phoenix's own RPC endpoint, which resolves
+//! asset keys for the local profile card. One worker coalesces updates so a
+//! stalled host cannot queue stale activities or leave a thread per app.
 
 use std::{
    collections::BTreeMap,
@@ -147,9 +140,8 @@ fn forward(host: &str, client_id: &str, activity: Option<Value>) {
    });
 }
 
-/// Sends the newest activity of each application to Phoenix's endpoint. One
-/// worker serves every application, so an idle application holds no thread and
-/// a stalled host cannot grow a queue of stale activities.
+/// Sends the newest activity of each application to Phoenix's endpoint.
+/// Updates coalesce per id, so a stalled host cannot queue stale activity.
 fn serve(host: &str) {
    let mut clients: BTreeMap<String, Client> = BTreeMap::new();
    let mut backoff = Duration::from_millis(250);
@@ -211,9 +203,8 @@ fn serve(host: &str) {
    }
 }
 
-/// A host connection that belongs to this process. The mirror target is the
-/// next endpoint name, so another process can hold it; the pipe or socket peer
-/// id proves which process answers.
+/// A host connection that belongs to this process. The endpoint name alone
+/// does not prove ownership, so the peer process id is checked first.
 fn connect_host(host: &str, client_id: &str) -> Option<Client> {
    let mut client = match Client::connect(host) {
       Ok(client) => client,

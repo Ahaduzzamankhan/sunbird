@@ -1,7 +1,5 @@
-//! The `SET_ACTIVITY` activity: Discord's Rich Presence fields and limits.
-//!
-//! Unknown fields are kept, so a newer library that sends one is not penalised,
-//! and the conversion to Phoenix's presence shape is here too.
+//! The `SET_ACTIVITY` payload: Discord's Rich Presence fields and limits.
+//! Unknown fields are kept, so a newer library is not penalised.
 
 use std::collections::BTreeMap;
 
@@ -115,49 +113,36 @@ impl std::error::Error for Invalid {}
 
 impl Activity {
    pub fn validate(&self) -> Result<(), Invalid> {
-      check_text("name", self.name.as_deref(), MAX_TEXT, "is longer than 128 characters")?;
-      check_text("details", self.details.as_deref(), MAX_TEXT, "is longer than 128 characters")?;
-      check_text("state", self.state.as_deref(), MAX_TEXT, "is longer than 128 characters")?;
-      check_text("url", self.url.as_deref(), MAX_URL, "is longer than 512 characters")?;
+      for (field, text, max) in [
+         ("name", self.name.as_deref(), MAX_TEXT),
+         ("details", self.details.as_deref(), MAX_TEXT),
+         ("state", self.state.as_deref(), MAX_TEXT),
+         ("url", self.url.as_deref(), MAX_URL),
+      ] {
+         check_text(field, text, max)?;
+      }
       if let Some(timestamps) = &self.timestamps {
-         let stamps = [
+         for (field, value) in [
             ("timestamps.start", timestamps.start),
             ("timestamps.end", timestamps.end),
-         ];
-         for (field, value) in stamps {
+         ] {
             if value.is_some_and(|value| value < 0) {
                return Err(Invalid::new(field, "is negative"));
             }
          }
       }
       if let Some(assets) = &self.assets {
-         check_text(
-            "assets.large_image",
-            assets.large_image.as_deref(),
-            MAX_ASSET,
-            "is longer than 256 characters",
-         )?;
-         check_text(
-            "assets.small_image",
-            assets.small_image.as_deref(),
-            MAX_ASSET,
-            "is longer than 256 characters",
-         )?;
-         check_text(
-            "assets.large_text",
-            assets.large_text.as_deref(),
-            MAX_TEXT,
-            "is longer than 128 characters",
-         )?;
-         check_text(
-            "assets.small_text",
-            assets.small_text.as_deref(),
-            MAX_TEXT,
-            "is longer than 128 characters",
-         )?;
+         for (field, text, max) in [
+            ("assets.large_image", assets.large_image.as_deref(), MAX_ASSET),
+            ("assets.small_image", assets.small_image.as_deref(), MAX_ASSET),
+            ("assets.large_text", assets.large_text.as_deref(), MAX_TEXT),
+            ("assets.small_text", assets.small_text.as_deref(), MAX_TEXT),
+         ] {
+            check_text(field, text, max)?;
+         }
       }
       if let Some(party) = &self.party {
-         check_text("party.id", party.id.as_deref(), MAX_TEXT, "is longer than 128 characters")?;
+         check_text("party.id", party.id.as_deref(), MAX_TEXT)?;
          if let Some([current, max]) = party.size
             && (current == 0 || max == 0 || current > max)
          {
@@ -165,42 +150,21 @@ impl Activity {
          }
       }
       if let Some(secrets) = &self.secrets {
-         check_text(
-            "secrets.join",
-            secrets.join.as_deref(),
-            MAX_TEXT,
-            "is longer than 128 characters",
-         )?;
-         check_text(
-            "secrets.spectate",
-            secrets.spectate.as_deref(),
-            MAX_TEXT,
-            "is longer than 128 characters",
-         )?;
-         check_text(
-            "secrets.match",
-            secrets.matched.as_deref(),
-            MAX_TEXT,
-            "is longer than 128 characters",
-         )?;
+         for (field, text) in [
+            ("secrets.join", secrets.join.as_deref()),
+            ("secrets.spectate", secrets.spectate.as_deref()),
+            ("secrets.match", secrets.matched.as_deref()),
+         ] {
+            check_text(field, text, MAX_TEXT)?;
+         }
       }
       if let Some(buttons) = &self.buttons {
          if buttons.len() > MAX_BUTTONS {
             return Err(Invalid::new("buttons", "holds more than 2 entries"));
          }
          for button in buttons {
-            check_text(
-               "buttons.label",
-               Some(button.label.as_str()),
-               32,
-               "is longer than 32 characters",
-            )?;
-            check_text(
-               "buttons.url",
-               Some(button.url.as_str()),
-               MAX_URL,
-               "is longer than 512 characters",
-            )?;
+            check_text("buttons.label", Some(button.label.as_str()), 32)?;
+            check_text("buttons.url", Some(button.url.as_str()), MAX_URL)?;
             if !(button.url.starts_with("https://") || button.url.starts_with("http://")) {
                return Err(Invalid::new("buttons.url", "is not an http(s) URL"));
             }
@@ -209,10 +173,8 @@ impl Activity {
       Ok(())
    }
 
-   /// The presence activity for this payload: the application id always comes
-   /// from the handshake, never from the payload, so one app cannot show
-   /// another's name or open its links. `name` is the application's name from
-   /// Discord, when the platform could look it up.
+   /// The presence for this payload. The application id and name always come
+   /// from the handshake and the API, never from the payload.
    #[must_use]
    pub fn presence(&self, client_id: &str, name: Option<String>) -> Value {
       let mut activity = self.clone();
@@ -230,10 +192,7 @@ impl Activity {
       );
       map.insert(
          "name".to_owned(),
-         Value::String(
-            name.or_else(|| self.name.clone())
-               .unwrap_or_else(|| client_id.to_owned()),
-         ),
+         Value::String(name.unwrap_or_else(|| client_id.to_owned())),
       );
       map.entry("type".to_owned()).or_insert_with(|| Value::from(0));
       map.entry("instance".to_owned())
@@ -252,14 +211,9 @@ const fn milliseconds(value: i64) -> i64 {
    }
 }
 
-fn check_text(
-   field: &'static str,
-   value: Option<&str>,
-   max: usize,
-   problem: &'static str,
-) -> Result<(), Invalid> {
+fn check_text(field: &'static str, value: Option<&str>, max: usize) -> Result<(), Invalid> {
    match value {
-      Some(value) if value.chars().count() > max => Err(Invalid::new(field, problem)),
+      Some(value) if value.chars().count() > max => Err(Invalid::new(field, "is too long")),
       _ => Ok(()),
    }
 }
@@ -333,6 +287,9 @@ mod tests {
       assert_eq!(presence["name"], "Real App");
       assert_eq!(presence["details"], "Testing");
       assert_eq!(presence["type"], 0);
+      // A payload name cannot stand in for the application's real name.
+      let unnamed = activity.presence("123456789012345678", None);
+      assert_eq!(unnamed["name"], "123456789012345678");
    }
 
    #[test]

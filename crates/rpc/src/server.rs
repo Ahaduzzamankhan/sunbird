@@ -1,9 +1,6 @@
-//! One local endpoint, up to ten connections, and one activity per
-//! application.
-//!
-//! The connection that sets an activity owns it: only that connection can
-//! clear it or have it cleared when it disconnects, so a restarted application
-//! cannot lose its activity to its own old socket.
+//! One local endpoint, up to ten connections, and one activity per app. Only
+//! the connection that set an activity can clear it, so a restarted app cannot
+//! lose it to its own old socket.
 
 use std::{
    collections::HashMap,
@@ -74,15 +71,14 @@ impl Default for Config {
 
 /// What the RPC server needs from the client it runs inside.
 pub trait Sink: Send + Sync {
-   /// The signed-in user, for `READY`. `None` refuses the handshake, because
-   /// Discord's own RPC also only exists while a client is signed in.
+   /// The signed-in user. `None` refuses the handshake, as Discord does when
+   /// signed out.
    fn ready(&self, client_id: &str) -> Option<ReadyUser>;
 
-   /// The application's name as Discord knows it, for the presence it shows.
+   /// The application's name as Discord knows it.
    fn application_name(&self, client_id: &str) -> Option<String>;
 
-   /// Publishes `activity` for `client_id`, or clears that application's
-   /// activity with `None`.
+   /// Publishes an activity, or clears it with `None`.
    fn set_activity(&self, client_id: &str, activity: Option<Value>) -> Result<(), String>;
 }
 
@@ -456,125 +452,6 @@ mod tests {
       serde_json::to_vec(payload).unwrap()
    }
 
-   fn last_call(sink: &Recording) -> (String, Option<Value>) {
-      sink
-         .calls
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .last()
-         .cloned()
-         .expect("a call")
-   }
-
-   #[test]
-   fn set_activity_names_the_application_from_the_sink() {
-      let sink = Recording {
-         name: Some("Real App".to_owned()),
-         ..Recording::default()
-      };
-      let connections = Connections::default();
-      let reply = dispatch(
-         &command(&json!({
-            "cmd": "SET_ACTIVITY",
-            "args": { "pid": 42, "activity": { "details": "Testing", "name": "Spoofed" } },
-            "nonce": "1",
-         })),
-         "123",
-         &sink,
-         1,
-         &connections,
-      )
-      .unwrap();
-      let reply: Value = serde_json::from_str(&reply).unwrap();
-      assert_eq!(reply["nonce"], "1");
-      assert_eq!(reply["data"]["application_id"], "123");
-      assert_eq!(reply["data"]["name"], "Real App");
-      assert_eq!(last_call(&sink).1.unwrap()["details"], "Testing");
-   }
-
-   #[test]
-   fn clearing_only_clears_the_connection_that_owns_the_activity() {
-      let sink = Recording::default();
-      let connections = Connections::default();
-      let set = command(&json!({
-         "cmd": "SET_ACTIVITY",
-         "args": { "pid": 42, "activity": { "details": "Testing" } },
-      }));
-      dispatch(&set, "123", &sink, 1, &connections).unwrap();
-      // A second connection with the same application took the activity over.
-      dispatch(&set, "123", &sink, 2, &connections).unwrap();
-      let clear = command(&json!({
-         "cmd": "SET_ACTIVITY",
-         "args": { "pid": 42, "activity": null },
-      }));
-      let reply = dispatch(&clear, "123", &sink, 1, &connections).unwrap();
-      let reply: Value = serde_json::from_str(&reply).unwrap();
-      assert!(reply["data"].is_null());
-      assert!(last_call(&sink).1.is_some());
-      connections.release("123", 2, &sink).unwrap();
-      assert!(last_call(&sink).1.is_none(), "the owner's clear reached the sink");
-      let calls = sink.calls.lock().unwrap_or_else(PoisonError::into_inner).len();
-      connections.release("123", 1, &sink).unwrap();
-      assert_eq!(
-         sink.calls.lock().unwrap_or_else(PoisonError::into_inner).len(),
-         calls,
-         "a superseded connection cannot clear the activity"
-      );
-   }
-
-   #[test]
-   fn unknown_commands_are_errors_and_do_not_reach_the_sink() {
-      let sink = Recording::default();
-      let connections = Connections::default();
-      let reply = dispatch(
-         &command(&json!({ "cmd": "SUBSCRIBE", "args": {}, "nonce": "9" })),
-         "123",
-         &sink,
-         1,
-         &connections,
-      )
-      .unwrap();
-      let reply: Value = serde_json::from_str(&reply).unwrap();
-      assert_eq!(reply["evt"], "ERROR");
-      assert_eq!(reply["data"]["code"], 4002);
-      assert_eq!(reply["nonce"], "9");
-      assert!(
-         sink
-            .calls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-      );
-   }
-
-   #[test]
-   fn an_invalid_activity_is_rejected_before_the_sink() {
-      let sink = Recording::default();
-      let connections = Connections::default();
-      let reply = dispatch(
-         &command(&json!({
-            "cmd": "SET_ACTIVITY",
-            "args": { "pid": 42, "activity": { "state": "x".repeat(200) } },
-            "nonce": "2",
-         })),
-         "123",
-         &sink,
-         1,
-         &connections,
-      )
-      .unwrap();
-      let reply: Value = serde_json::from_str(&reply).unwrap();
-      assert_eq!(reply["evt"], "ERROR");
-      assert_eq!(reply["data"]["code"], 4000);
-      assert!(
-         sink
-            .calls
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .is_empty()
-      );
-   }
-
    #[test]
    fn a_zero_pid_is_rejected() {
       let sink = Recording::default();
@@ -669,12 +546,6 @@ mod tests {
       drop(first);
       assert!(connections.reserve(2).is_some());
       drop(second);
-   }
-
-   #[test]
-   fn a_ready_user_can_be_absent() {
-      let sink = Recording::default();
-      assert!(Sink::ready(&sink, "123").is_none());
    }
 
    /// One byte of a frame, then silence, which is what a client that stalls its

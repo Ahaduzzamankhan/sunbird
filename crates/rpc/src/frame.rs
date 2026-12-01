@@ -82,21 +82,15 @@ pub fn read<R: Read + ?Sized>(reader: &mut R) -> Result<Option<Frame>, FrameErro
 
 fn read_header<R: Read + ?Sized>(reader: &mut R) -> Result<Option<[u8; HEADER_LEN]>, FrameError> {
    let mut header = [0u8; HEADER_LEN];
-   let mut filled = 0;
-   while filled < HEADER_LEN {
-      match reader.read(&mut header[filled..]) {
-         Ok(0) if filled == 0 => return Ok(None),
-         Ok(0) => {
-            return Err(FrameError::Io(io::Error::new(
-               io::ErrorKind::UnexpectedEof,
-               "the frame header ended early",
-            )));
-         }
-         Ok(read) => filled += read,
+   loop {
+      match reader.read(&mut header[..1]) {
+         Ok(0) => return Ok(None),
+         Ok(_) => break,
          Err(err) if err.kind() == io::ErrorKind::Interrupted => {},
-         Err(err) => return Err(FrameError::Io(err)),
+         Err(err) => return Err(err.into()),
       }
    }
+   reader.read_exact(&mut header[1..])?;
    Ok(Some(header))
 }
 

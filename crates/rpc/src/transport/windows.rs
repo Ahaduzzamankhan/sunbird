@@ -3,10 +3,15 @@
 
 use std::{
    ffi::c_void,
+   fs::File,
    io::{
       self,
       Read,
       Write,
+   },
+   os::windows::io::{
+      AsRawHandle as _,
+      FromRawHandle as _,
    },
    ptr,
    time::{
@@ -78,20 +83,6 @@ unsafe extern "system" {
       template: Handle,
    ) -> Handle;
    fn WaitNamedPipeW(name: *const u16, timeout: u32) -> i32;
-   fn ReadFile(
-      handle: Handle,
-      buffer: *mut c_void,
-      len: u32,
-      read: *mut u32,
-      overlapped: *mut c_void,
-   ) -> i32;
-   fn WriteFile(
-      handle: Handle,
-      buffer: *const c_void,
-      len: u32,
-      written: *mut u32,
-      overlapped: *mut c_void,
-   ) -> i32;
    fn GetNamedPipeServerProcessId(pipe: Handle, pid: *mut u32) -> i32;
    fn CloseHandle(handle: Handle) -> i32;
    fn GetLastError() -> u32;
@@ -184,7 +175,11 @@ impl Listener {
       let error = if connected { 0 } else { last_error() };
       if connected || error == ERROR_PIPE_CONNECTED {
          self.pending = NULL_HANDLE;
-         return Ok(Box::new(Connection { handle }));
+         // SAFETY: the listener hands this connected instance to one
+         // connection, which owns and closes the handle.
+         return Ok(Box::new(Connection {
+            file: unsafe { File::from_raw_handle(handle) },
+         }));
       }
       self.pending = NULL_HANDLE;
       // SAFETY: this instance never carried a client, so it only closes.
@@ -225,7 +220,10 @@ pub fn connect(endpoint: &str) -> io::Result<Box<dyn super::Stream>> {
          )
       };
       if handle != INVALID_HANDLE_VALUE {
-         return Ok(Box::new(Connection { handle }));
+         // SAFETY: a successful CreateFileW returns a handle this client owns.
+         return Ok(Box::new(Connection {
+            file: unsafe { File::from_raw_handle(handle) },
+         }));
       }
       let err = io::Error::last_os_error();
       if err.raw_os_error() != Some(ERROR_PIPE_BUSY) {
@@ -241,76 +239,23 @@ pub fn connect(endpoint: &str) -> io::Result<Box<dyn super::Stream>> {
 }
 
 struct Connection {
-   handle: Handle,
-}
-
-// SAFETY: the handle moves with the connection to exactly one thread.
-unsafe impl Send for Connection {}
-
-impl Drop for Connection {
-   fn drop(&mut self) {
-      // SAFETY: the connection owns this connected instance.
-      unsafe { CloseHandle(self.handle) };
-   }
+   file: File,
 }
 
 impl Read for Connection {
    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-      if buffer.is_empty() {
-         return Ok(0);
-      }
-      let len = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-      let mut read = 0;
-      // SAFETY: `buffer` is writable for `len` bytes and `read` is a valid out
-      // slot. The handle is a connected byte-mode pipe.
-      let ok = unsafe {
-         ReadFile(
-            self.handle,
-            buffer.as_mut_ptr().cast(),
-            len,
-            &raw mut read,
-            ptr::null_mut(),
-         )
-      };
-      if ok == 0 {
-         let err = io::Error::last_os_error();
-         return match err.raw_os_error() {
-            Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA) => Ok(0),
-            _ => Err(err),
-         };
-      }
-      Ok(usize::try_from(read).unwrap_or(0))
+      self.file.read(buffer)
    }
 }
 
 impl Write for Connection {
    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-      if buffer.is_empty() {
-         return Ok(0);
-      }
-      let len = u32::try_from(buffer.len()).unwrap_or(u32::MAX);
-      let mut written = 0;
-      // SAFETY: `buffer` is readable for `len` bytes and `written` is a valid
-      // out slot.
-      let ok = unsafe {
-         WriteFile(
-            self.handle,
-            buffer.as_ptr().cast(),
-            len,
-            &raw mut written,
-            ptr::null_mut(),
-         )
-      };
-      if ok == 0 {
-         return Err(io::Error::last_os_error());
-      }
-      Ok(usize::try_from(written).unwrap_or(0))
+      self.file.write(buffer)
    }
 
    fn flush(&mut self) -> io::Result<()> {
-      // WriteFile already put the bytes in the pipe. FlushFileBuffers waits
-      // for the client to read them, which lets a stalled client hold the
-      // handshake slot during a timeout rejection.
+      // A pipe write is already in the pipe. FlushFileBuffers would wait for
+      // the client to read it, which lets a stalled client hold a slot.
       Ok(())
    }
 }
@@ -319,7 +264,7 @@ impl super::Stream for Connection {
    fn peer(&self) -> io::Result<(u32, u32)> {
       let mut pid = 0;
       // SAFETY: the handle is a connected pipe and `pid` is a valid out slot.
-      if unsafe { GetNamedPipeServerProcessId(self.handle, &raw mut pid) } == 0 {
+      if unsafe { GetNamedPipeServerProcessId(self.file.as_raw_handle(), &raw mut pid) } == 0 {
          return Err(io::Error::last_os_error());
       }
       Ok((0, pid))
@@ -333,7 +278,7 @@ impl super::Stream for Connection {
          // size asks only how many bytes are waiting.
          let ok = unsafe {
             PeekNamedPipe(
-               self.handle,
+               self.file.as_raw_handle(),
                ptr::null_mut(),
                0,
                ptr::null_mut(),
