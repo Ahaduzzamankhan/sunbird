@@ -916,6 +916,21 @@ impl Builder {
       Some(badge)
    }
 
+   /// A small pill in `tint`, filled with the same color at `alpha`, for the
+   /// header's status chips, in [`Self::compat_badge`]'s geometry.
+   fn chip(&self, label: &str, tint: [f32; 4], alpha: f32) -> Option<RawDiv> {
+      let mut pill = self.text_line(label, tint, 12.0)?;
+      self.style_div(&mut pill, |s| {
+         s.solid_background([tint[0], tint[1], tint[2], alpha]);
+         s.lengths(&s.at.corner_radii, gpui_px(6.0));
+         s.length(s.at.padding[0], gpui_px(3.0));
+         s.length(s.at.padding[1], gpui_px(9.0));
+         s.length(s.at.padding[2], gpui_px(3.0));
+         s.length(s.at.padding[3], gpui_px(9.0));
+      });
+      Some(pill)
+   }
+
    /// Subtle 1px horizontal divider line between sections or rows.
    fn divider(&self) -> RawDiv {
       let border = crate::mana_theme::color_to_hsla(
@@ -2073,13 +2088,7 @@ pub fn render_sunbird_page(
    let mut root = b.v_stack(16.0);
 
    // 1. Header + Category Tab Bar
-   let summary = format!(
-      "v{} · {enabled_count}/{} plugins active · {} for DevTools",
-      update::VERSION,
-      plugins.len(),
-      phoenix_ui_desktop::DEVTOOLS_SHORTCUT,
-   );
-   root = b.push_div(root, b.text_block("Sunbird", &summary));
+   root = b.push_div(root, render_header(&b, plugins.len(), enabled_count));
 
    let variant_for = |t: Tab| {
       if ui.tab == t {
@@ -2134,6 +2143,85 @@ pub fn render_sunbird_page(
 
    b.write_any(root, sret);
    true
+}
+
+/// The page's header card: which Sunbird this is, what state it is in, and the
+/// two actions that matter on every tab.
+fn render_header(b: &Builder, total: usize, enabled: usize) -> RawDiv {
+   let pal = crate::mana_theme::sunbird_palette();
+   let text = crate::mana_theme::color_to_hsla(pal.text, None);
+   let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+   let accent = crate::mana_theme::color_to_hsla(pal.accent, None);
+   let danger = crate::mana_theme::color_to_hsla(pal.danger, None);
+   let positive = crate::mana_theme::color_to_hsla(pal.positive, None);
+
+   let mut header = b.card(10.0, 16.0, 10.0, 0.20);
+
+   let mut top = b.h_row(12.0, true);
+   let mut names = b.v_stack(4.0);
+   let counts = if total == 0 {
+      format!("v{} · No plugins installed yet", update::VERSION)
+   } else {
+      format!("v{} · {enabled} of {total} plugins on", update::VERSION)
+   };
+   // The styled lines need optional symbols; a build without them still names
+   // Sunbird and its version through the required text block.
+   match (
+      b.text_line_weighted("Sunbird", text, 22.0, Some(600.0)),
+      b.text_line(&counts, muted, 14.0),
+   ) {
+      (Some(title), Some(sub)) => {
+         names = b.push_div(names, title);
+         names = b.push_div(names, sub);
+      }
+      _ => names = b.push_div(names, b.text_block("Sunbird", &counts)),
+   }
+   top = b.push_div(top, names);
+
+   let mut actions = b.h_row(8.0, false);
+   actions = b.push_button(
+      actions,
+      "sunbird-header-reload",
+      "Reload All",
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::ReloadAll,
+   );
+   actions = b.push_button(
+      actions,
+      "sunbird-header-devtools",
+      "DevTools",
+      BtnVariant::Secondary,
+      BtnSize::Small,
+      Action::OpenDevTools,
+   );
+   top = b.push_div(top, actions);
+   header = b.push_div(header, top);
+
+   // What is wrong or waiting, then where the console is. A healthy build shows
+   // only the console chip, so the row never crowds the title.
+   let mut chips = b.h_row(8.0, false);
+   let failed = crate::health::snapshot().feature_failures().len();
+   if failed > 0 {
+      let plural = if failed == 1 { "patch" } else { "patches" };
+      let label = format!("{failed} {plural} off on this Discord build");
+      if let Some(chip) = b.chip(&label, danger, 0.16) {
+         chips = b.push_div(chips, chip);
+      }
+   }
+   let waiting = update::found().is_some_and(|found| {
+      found.loader.is_some() || !found.plugins.is_empty()
+   });
+   if waiting
+      && let Some(chip) = b.chip("Update available", positive, 0.16)
+   {
+      chips = b.push_div(chips, chip);
+   }
+   let console = format!("DevTools: {}", phoenix_ui_desktop::DEVTOOLS_SHORTCUT);
+   if let Some(chip) = b.chip(&console, accent, 0.10) {
+      chips = b.push_div(chips, chip);
+   }
+   b.push_div(header, chips)
 }
 
 /// Settings' gear, for a card whose plugin has settings.
@@ -2313,9 +2401,15 @@ fn render_grid(
    b.push_div(root, grid)
 }
 
-/// A half-width card: `title` and `desc` on the left, `controls` on the
-/// right.
-fn grid_card(b: &Builder, title: &str, desc: &str, controls: RawDiv) -> RawDiv {
+/// A half-width card: `title` and `desc` (with `badge` under them) on the
+/// left, `controls` on the right.
+fn grid_card(
+   b: &Builder,
+   title: &str,
+   desc: &str,
+   badge: Option<RawDiv>,
+   controls: RawDiv,
+) -> RawDiv {
    const ALIGN_START: u8 = 2;
    const JUSTIFY_SPACE_BETWEEN: u8 = 6;
    let pal = crate::mana_theme::sunbird_palette();
@@ -2339,12 +2433,15 @@ fn grid_card(b: &Builder, title: &str, desc: &str, controls: RawDiv) -> RawDiv {
       // pushed the pair past the page and the text past the controls.
       s.length(s.at.min_size[0], gpui_px(0.0));
    });
-   let mut text = b.raw_div();
+   let mut text = b.v_stack(6.0);
    b.style_div(&mut text, |s| {
       s.length(s.at.min_size[0], gpui_px(0.0));
       s.float(s.at.flex_shrink, 1.0);
    });
    text = b.push_div(text, b.text_block(title, desc));
+   if let Some(badge) = badge {
+      text = b.push_div(text, badge);
+   }
    card = b.push_div(card, text);
    let mut controls = controls;
    b.style_div(&mut controls, |s| s.float(s.at.flex_shrink, 0.0));
@@ -2454,7 +2551,8 @@ fn plugin_card(b: &Builder, plugin: &phoenix_runtime::PluginInfo) -> RawDiv {
          Action::TogglePlugin(plugin.name.clone()),
       ),
    );
-   grid_card(b, &plugin.name, &desc, controls)
+   let badge = b.compat_badge(DesktopCompat::of(&plugin.name));
+   grid_card(b, &plugin.name, &desc, badge, controls)
 }
 
 /// The filters, then the site's plugins as a grid of cards, each with its
@@ -2560,10 +2658,11 @@ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
       desc.push_str(" · Note: ");
       desc.push_str(note);
    }
-   // The tag goes under the button, in the space the description leaves.
+   // The button sits in the space the description leaves; the support tag
+   // goes under the description, in the text column.
    let mut column = b.v_stack(8.0);
    b.style_div(&mut column, |s| s.set(s.at.align_items, ALIGN_END));
-   let mut controls = b.push_button(
+   let controls = b.push_button(
       column,
       &format!("sunbird-cat-{}", item.name),
       if installed { "Reinstall" } else { "Install" },
@@ -2575,10 +2674,8 @@ fn catalog_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
       BtnSize::Small,
       Action::InstallCatalog(item.name.clone()),
    );
-   if let Some(badge) = b.compat_badge(DesktopCompat::of(&item.name)) {
-      controls = b.push_div(controls, badge);
-   }
-   grid_card(b, &item.name, &desc, controls)
+   let badge = b.compat_badge(DesktopCompat::of(&item.name));
+   grid_card(b, &item.name, &desc, badge, controls)
 }
 
 /// The page the last gear or info icon opened, rebuilt after each change on
@@ -2829,8 +2926,28 @@ fn setting_section(plugin: &str, setting: &phoenix_runtime::Setting) -> ModalSec
    }
 }
 
+/// A muted heading above a card, so a long tab reads as groups.
+fn section_title(b: &Builder, mut root: RawDiv, title: &str) -> RawDiv {
+   let pal = crate::mana_theme::sunbird_palette();
+   let muted = crate::mana_theme::color_to_hsla(pal.text_muted, None);
+   if let Some(label) = b.text_line_weighted(title, muted, 13.0, Some(600.0)) {
+      root = b.push_div(root, label);
+   }
+   root
+}
+
 fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
-   // Card 1: Discord & Developer controls
+   root = section_title(b, root, "Developer");
+   root = b.push_div(root, developer_card(b));
+   root = section_title(b, root, "Startup");
+   root = b.push_div(root, startup_card(b));
+   root = section_title(b, root, "Updates");
+   root = b.push_div(root, updates_card(b));
+   root
+}
+
+/// Discord's staff switches and the two runtime controls.
+fn developer_card(b: &Builder) -> RawDiv {
    let mut dev_card = b.card(12.0, 16.0, 8.0, 0.20);
    dev_card = b.push_div(
       dev_card,
@@ -2871,9 +2988,11 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
          Action::ReloadAll,
       ),
    );
-   root = b.push_div(root, dev_card);
+   dev_card
+}
 
-   // Card 2: how the launcher starts Sunbird (`launcher.conf`)
+/// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.
+fn startup_card(b: &Builder) -> RawDiv {
    let config = crate::config::load();
    let mut start_card = b.card(12.0, 16.0, 8.0, 0.20);
    start_card = b.push_div(
@@ -2916,11 +3035,12 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
          ),
       );
    }
-   root = b.push_div(root, start_card);
+   start_card
+}
 
-   // Card 3: Updates
+/// Sunbird's own update check.
+fn updates_card(b: &Builder) -> RawDiv {
    let (upd_desc, upd_btn, upd_var, upd_act) = updates_card_state();
-
    let mut upd_card = b.card(10.0, 16.0, 8.0, 0.20);
    upd_card = b.push_div(
       upd_card,
@@ -2935,7 +3055,7 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
       ),
    );
    upd_card = b.push_div(b.push_div(upd_card, b.divider()), server_row(b));
-   b.push_div(root, upd_card)
+   upd_card
 }
 
 const SERVER_INVITE: &str = "https://discord.gg/qbgpUg4ZFj";
