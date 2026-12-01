@@ -56,13 +56,22 @@ use phoenix_runtime::{
    },
    js::At,
 };
-use phoenix_sigs::desktop::{
-   self,
-   Dismiss,
-   FieldLayout,
-   ModalLayout,
-   ScaleFadeLayout,
+#[cfg(arm64_desktop)]
+use phoenix_sigs::locate::{
+   gpui_layout::DivLayout,
+   modal,
+};
+use phoenix_sigs::{
    layout,
+   locate::{
+      fields::FieldLayout,
+      modal::{
+         Dismiss,
+         ModalLayout,
+      },
+      scale_fade::ScaleFadeLayout,
+      settings,
+   },
 };
 
 use crate::{
@@ -82,6 +91,7 @@ use crate::{
       gpui_px,
       intern_str,
    },
+   located::LazyIndex,
    os::{
       DesktopOs,
       Os,
@@ -152,6 +162,9 @@ pub struct ModalButton {
    pub on_press: Arc<dyn Fn() + Send + Sync>,
 }
 
+/// What pressing an element on a page does, run on a worker thread.
+pub type OnPress = Arc<dyn Fn() + Send + Sync>;
+
 /// A section inside a native GPUI page modal (`phoenix.ui.openPage`).
 #[derive(Clone)]
 pub enum ModalSection {
@@ -194,6 +207,18 @@ pub enum ModalSection {
       page:     u64,
       root:     PageNode,
       on_event: Arc<dyn Fn(PageEvent) + Send + Sync>,
+   },
+   /// A dropdown showing `chosen`. `toggle` opens and closes its menu of
+   /// `options` (label, whether chosen, what picking it does), drawn under it
+   /// while `open`, with checkmarks on chosen options when `checks`.
+   Select {
+      label:       String,
+      description: Option<String>,
+      chosen:      String,
+      open:        bool,
+      checks:      bool,
+      toggle:      OnPress,
+      options:     Vec<(String, bool, OnPress)>,
    },
 }
 
@@ -952,22 +977,30 @@ struct PageFieldState {
 static PAGE_FIELDS: LazyLock<Mutex<HashMap<String, PageFieldState>>> =
    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-type FieldEdit = (Arc<dyn Fn(String) + Send + Sync>, String);
+type PageJob = Box<dyn FnOnce() + Send>;
 
-/// Runs page text box edits on one thread in the order the frames saw them.
-fn field_edits() -> &'static mpsc::Sender<FieldEdit> {
-   static WORKER: OnceLock<mpsc::Sender<FieldEdit>> = OnceLock::new();
-   WORKER.get_or_init(|| {
-      let (tx, rx) = mpsc::channel::<FieldEdit>();
-      let _ = std::thread::Builder::new()
-         .name("sunbird-field-edits".to_owned())
+/// Runs page text box edits and presses on one thread in the order the frames
+/// saw them, so a page never rebuilds from two threads at once.
+fn page_work(job: impl FnOnce() + Send + 'static) {
+   static WORKER: OnceLock<Option<mpsc::Sender<PageJob>>> = OnceLock::new();
+   let worker = WORKER.get_or_init(|| {
+      let (tx, rx) = mpsc::channel::<PageJob>();
+      std::thread::Builder::new()
+         .name("sunbird-page-work".to_owned())
          .spawn(move || {
-            while let Ok((on_change, text)) = rx.recv() {
-               on_change(text);
+            while let Ok(job) = rx.recv() {
+               if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
+                  log::error!("desktop modal: a page job panicked");
+               }
             }
-         });
-      tx
-   })
+         })
+         .inspect_err(|err| log::warn!("desktop modal: page worker: {err}"))
+         .ok()
+         .map(|_| tx)
+   });
+   if let Some(worker) = worker {
+      let _ = worker.send(Box::new(job));
+   }
 }
 
 /// Fills every page text box from its section's value again on its next
@@ -1179,6 +1212,18 @@ static SWALLOW_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
    extra:         ptr::null(),
 };
 
+/// A press on a plain element on a page, like a dropdown's picker. It is
+/// zero-sized, so the [`ModalAction`]'s id plus one rides in its data pointer.
+static MODAL_PRESS_VTBL: RcFnVtbl = RcFnVtbl {
+   drop_in_place: noop_drop as *const c_void,
+   size:          0,
+   align:         1,
+   call_once:     modal_press as *const c_void,
+   call_mut:      modal_press as *const c_void,
+   call:          modal_press as *const c_void,
+   extra:         ptr::null(),
+};
+
 pub const PHASE_BUBBLE: u8 = 0;
 pub const PHASE_CAPTURE: u8 = 1;
 
@@ -1334,6 +1379,31 @@ unsafe fn card_press(
    });
 }
 
+/// Set once the missing listener for selects has been logged, since pages
+/// are built every frame.
+static SELECT_UNPRESSABLE: AtomicBool = AtomicBool::new(false);
+
+/// Runs the page action in `data` like a button press, see
+/// [`MODAL_PRESS_VTBL`].
+unsafe fn modal_press(
+   data: *const u8,
+   _event: *const c_void,
+   phase: u8,
+   hitbox: *const c_void,
+   window: *const c_void,
+   _app: *mut u8,
+) {
+   let _ = std::panic::catch_unwind(|| {
+      if phase != PHASE_BUBBLE || !hovered(hitbox, window) || active_modal().active.is_none() {
+         return;
+      }
+      if let Some(ModalAction::PageButton(cb)) = lookup_modal_action((data as u64).wrapping_sub(1))
+      {
+         page_work(move || cb());
+      }
+   });
+}
+
 /// Ends a press on the element after its own listeners ran, so what lies
 /// under it never sees the press.
 unsafe fn swallow_press(
@@ -1441,7 +1511,7 @@ unsafe fn modal_switch_callback(
       let id = unsafe { *self_ptr };
       if let Some(ModalAction::Switch(on_toggle)) = lookup_modal_action(id) {
          let on = checked != 0;
-         std::thread::spawn(move || on_toggle(on));
+         page_work(move || on_toggle(on));
       }
    });
 }
@@ -1468,9 +1538,7 @@ unsafe extern "C" fn modal_button_callback(
       };
       match action {
          ModalAction::Close => close_active(),
-         ModalAction::PageButton(cb) => {
-            std::thread::spawn(move || cb());
-         },
+         ModalAction::PageButton(cb) => page_work(move || cb()),
          ModalAction::Switch(_) => {},
          ModalAction::CopyCode => {
             if let Some(code) = read_code_field(app) {
@@ -1839,7 +1907,7 @@ fn save_setting(app: *mut c_void, field: &SettingField) {
    );
    close_active();
    if let Some(then) = field.then.clone() {
-      std::thread::spawn(move || then());
+      page_work(move || then());
    }
 }
 
@@ -1982,10 +2050,8 @@ fn set_dismiss(found: &Dismiss, interactivity: usize) {
 /// Fallback on macOS if native modal resolution fails: still resolve
 /// `mouse_down` so `rowDoubleTap` keeps working.
 #[cfg(arm64_desktop)]
-fn install_mouse_down_fallback(image: &Image<'static>, div: &desktop::DivLayout) {
-   match crate::located::get("macos::mouse_down", || {
-      phoenix_sigs::macos::mouse_down(image, div)
-   }) {
+fn install_mouse_down_fallback(ix: &LazyIndex<'_>, div: &DivLayout) {
+   match crate::located::get("modal::dismiss", || modal::dismiss(ix, div)) {
       Ok(found) => {
          set_dismiss(&found, div.interactivity);
          log::info!("desktop mouse_down: resolved {found:x?}");
@@ -1997,8 +2063,8 @@ fn install_mouse_down_fallback(image: &Image<'static>, div: &desktop::DivLayout)
 /// Locates Discord's native `Modal`, `Div::id`, `TextInput`/`TextArea`, and
 /// window root render, then hooks `WindowRoot::render`.
 #[expect(clippy::too_many_lines, reason = "one symbol table per located group")]
-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let (Some(div_into_any), Some(gpui_layout)) = (gpui::div_into_any_addr(), gpui::layout()) else {
+pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let (Some(_), Some(gpui_layout)) = (gpui::div_into_any_addr(), gpui::layout()) else {
       log::warn!("desktop modal: GPUI builders unavailable, skipping");
       return;
    };
@@ -2006,19 +2072,13 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       log::warn!("desktop modal: Div::child(AnyElement) unavailable, skipping");
       return;
    }
-   let located = if crate::X86_CODE {
-      crate::located::MODAL.get(ix)
-   } else {
-      crate::located::get("macos::modal", || {
-         phoenix_sigs::macos::modal(image, div_into_any, &gpui_layout.div)
-      })
-   };
+   let located = crate::located::MODAL.get(ix);
    let found = match located {
       Ok(m) => m,
       Err(err) => {
          log::warn!("desktop modal: {err}, native modals disabled");
          #[cfg(arm64_desktop)]
-         install_mouse_down_fallback(image, &gpui_layout.div);
+         install_mouse_down_fallback(ix, &gpui_layout.div);
          return;
       },
    };
@@ -2054,14 +2114,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    };
    let _ = MODAL_SYM.set(modal_sym);
 
-   let tf = if crate::X86_CODE {
-      crate::located::TEXT_FIELDS.get(ix)
-   } else {
-      crate::located::get("macos::text_fields", || {
-         phoenix_sigs::macos::text_fields(image)
-      })
-   };
-   match tf {
+   match crate::located::TEXT_FIELDS.get(ix) {
       Ok(tf) => {
          let wrapped = (|| -> Result<TextFieldSymbols, &'static str> {
             let cx_new_single = sret_wrap(tf.cx_new_single)?;
@@ -2131,8 +2184,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       return;
    };
    let _ = ORIG_OVERLAY_RENDER.set(orig);
-   install_settings_layer(image);
-   install_transitions(image, ix);
+   install_settings_layer(image, ix);
+   install_transitions(ix);
    crate::notices::enable();
    log::info!(
       "desktop modal: hooked Workspace::render_overlays @ {:#x} (push={:#x}) {:x?}",
@@ -2144,14 +2197,8 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
 
 /// Hooks the Settings layer's render, so modals opened over Settings draw
 /// above it.
-fn install_settings_layer(image: &Image<'static>) {
-   let located = if crate::X86_CODE {
-      crate::located::get("desktop::settings_layer", || desktop::settings_layer(image))
-   } else {
-      crate::located::get("macos::settings_layer", || {
-         phoenix_sigs::macos::settings_layer(image)
-      })
-   };
+fn install_settings_layer(image: &Image<'static>, ix: &LazyIndex<'_>) {
+   let located = crate::located::get("settings::settings_layer", || settings::settings_layer(ix));
    let func = match located {
       Ok(func) => func,
       Err(err) => {
@@ -2174,14 +2221,8 @@ fn install_settings_layer(image: &Image<'static>) {
    }
 }
 
-fn install_transitions(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
-   let anim = if crate::X86_CODE {
-      crate::located::ANIMATION_FRAME.get(ix)
-   } else {
-      crate::located::get("macos::animation_frame", || {
-         phoenix_sigs::macos::animation_frame(image)
-      })
-   };
+fn install_transitions(ix: &LazyIndex<'_>) {
+   let anim = crate::located::ANIMATION_FRAME.get(ix);
    match anim {
       Ok(addr) => {
          // SAFETY: resolved GPUI `animation_frame(window, app)` with C/Rust ABI.
@@ -2194,8 +2235,8 @@ fn install_transitions(image: &Image<'static>, ix: &crate::located::LazyIndex<'_
    }
 
    if !crate::X86_CODE {
-      match crate::located::get("macos::scale_fade", || {
-         phoenix_sigs::macos::scale_fade(image)
+      match crate::located::get("scale_fade::scale_fade", || {
+         phoenix_sigs::locate::scale_fade::scale_fade(ix)
       }) {
          Ok(sf) => {
             match sret_wrap(sf.into_any) {
@@ -3123,6 +3164,48 @@ fn build_page_body(
                body = gpui::push_div(body, row);
             }
          },
+         ModalSection::Select {
+            label,
+            description,
+            chosen,
+            open,
+            checks,
+            toggle,
+            options,
+         } => {
+            let mut block = gpui::v_stack(6.0)?;
+            if let Some(hdr) = plain_text_div(label, None, 14.0) {
+               block = gpui::push_div(block, hdr);
+            }
+            if let Some(desc) = description.as_deref().filter(|desc| !desc.is_empty())
+               && let Some(line) = plain_text_div(desc, Some(muted), 12.0)
+            {
+               block = gpui::push_div(block, line);
+            }
+            let labels: Vec<(&str, bool)> = options
+               .iter()
+               .map(|(label, chosen, _)| (label.as_str(), *chosen))
+               .collect();
+            let pressable = |mut div: RawDiv, at: Option<usize>| {
+               let press = at.map_or(toggle, |at| &options[at].2);
+               let action = register_modal_action(ModalAction::PageButton(Arc::clone(press)));
+               gpui::pointing(&mut div);
+               if !listen_mouse_down(&mut div, (action + 1) as *mut u8, &MODAL_PRESS_VTBL)
+                  && !SELECT_UNPRESSABLE.swap(true, Ordering::Relaxed)
+               {
+                  log::warn!("desktop modal: no mouse-down listener, selects can't be pressed");
+               }
+               div
+            };
+            if let Some((picker, menu)) = gpui::dropdown(chosen, *open, &labels, *checks, pressable)
+            {
+               block = gpui::push_div(block, picker);
+               if let Some(menu) = menu {
+                  block = gpui::push_div(block, menu);
+               }
+            }
+            body = gpui::push_div(body, block);
+         },
          ModalSection::Field {
             id,
             label,
@@ -3497,7 +3580,8 @@ unsafe fn page_field(
    };
 
    if changed {
-      let _ = field_edits().send((Arc::clone(on_change), text));
+      let on_change = Arc::clone(on_change);
+      page_work(move || on_change(text));
    }
 
    // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI app,

@@ -760,6 +760,10 @@ enum ControlJson<'a> {
       value:   &'a str,
       options: Vec<ChoiceJson<'a>>,
    },
+   Multiselect {
+      value:   &'a [String],
+      options: Vec<ChoiceJson<'a>>,
+   },
    Number {
       value: f64,
    },
@@ -777,6 +781,18 @@ struct SettingJson<'a> {
    control:     ControlJson<'a>,
 }
 
+fn choices_json(options: &[crate::Choice]) -> Vec<ChoiceJson<'_>> {
+   options
+      .iter()
+      .map(|choice| {
+         ChoiceJson {
+            value: &choice.value,
+            label: &choice.label,
+         }
+      })
+      .collect()
+}
+
 impl<'a> From<&'a Setting> for SettingJson<'a> {
    fn from(setting: &'a Setting) -> Self {
       let control = match &setting.control {
@@ -790,15 +806,13 @@ impl<'a> From<&'a Setting> for SettingJson<'a> {
          Control::Select { options, chosen } => {
             ControlJson::Select {
                value:   chosen,
-               options: options
-                  .iter()
-                  .map(|choice| {
-                     ChoiceJson {
-                        value: &choice.value,
-                        label: &choice.label,
-                     }
-                  })
-                  .collect(),
+               options: choices_json(options),
+            }
+         },
+         Control::Multi { options, chosen } => {
+            ControlJson::Multiselect {
+               value:   chosen,
+               options: choices_json(options),
             }
          },
          Control::Number(value) => ControlJson::Number { value: *value },

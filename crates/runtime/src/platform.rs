@@ -85,7 +85,13 @@ pub enum Tweak {
    SpotifyKeepPlayingInVoice,
    SpotifyKeepActivityWhenIdle,
    UnlockStreamQuality,
+   /// The message hover bar shows this many quick reactions.
+   QuickReactions(u8),
 }
+
+/// The name of [`Tweak::QuickReactions`] before its count, like
+/// `quick-reactions-5`.
+const QUICK_REACTIONS: &str = "quick-reactions-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -104,7 +110,10 @@ impl FromStr for Tweak {
          "spotify-keep-playing-in-voice" => Self::SpotifyKeepPlayingInVoice,
          "spotify-keep-activity-when-idle" => Self::SpotifyKeepActivityWhenIdle,
          "unlock-stream-quality" => Self::UnlockStreamQuality,
-         _ => return Err(()),
+         _ => {
+            let count = name.strip_prefix(QUICK_REACTIONS).ok_or(())?;
+            return count.parse().map(Self::QuickReactions).map_err(drop);
+         },
       })
    }
 }

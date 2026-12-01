@@ -287,6 +287,7 @@ impl Platform for Mobile {
          | Tweak::SaveAvatars
          | Tweak::CollapseChannels
          | Tweak::StayAfterForward
+         | Tweak::QuickReactions(_)
          | Tweak::SpotifyKeepPlayingInVoice
          | Tweak::SpotifyKeepActivityWhenIdle
          | Tweak::UnlockStreamQuality => Err(UiRefusal::NotOnThisPlatform),

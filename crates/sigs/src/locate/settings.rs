@@ -79,6 +79,12 @@ impl VisibilityGuard {
    pub const fn imm8(&self) -> usize {
       self.cmp + self.len as usize - 1
    }
+
+   /// `cmp wN, #0xe`, written over the arm64 guard's `cmp wN, #0xf`.
+   #[must_use]
+   pub const fn lowered(cmp: u32) -> u32 {
+      (cmp & !(0xFFF << 10)) | (0xE << 10)
+   }
 }
 
 /// Every copy of `is_page_visible`'s page-range guard, which the runtime
@@ -730,4 +736,23 @@ pub fn optimistic_delete_of<'ix>(ix: &'ix Index<'ix>) -> Found<OptimisticDelete>
    let registry = ix.registry()?;
    let id = registry.id("MESSAGE_DELETE").ok_or("no MESSAGE_DELETE")?;
    optimistic_delete(ix, ix.func(registry.entry(id).handler)?)
+}
+
+/// The Settings layer's render, `fn(sret: *mut AnyElement, layer, window, cx)`.
+///
+/// The one function that loads both its `layer-trap-` focus-trap id and
+/// `settings-layer`. It draws above `Workspace::render_overlays`, so plugin
+/// modals opened over Settings go inside it.
+pub fn settings_layer(ix: &Index<'_>) -> Found<usize> {
+   const LAYER: &[u8] = b"settings-layer";
+   let names_layer = |func: &Func<'_>| {
+      func
+         .loads()
+         .into_iter()
+         .any(|target| ix.image.read(target, LAYER.len()) == Some(LAYER))
+   };
+   ix.literal(b"layer-trap-")
+      .filter(names_layer)
+      .one("settings layer render")
+      .map(|func| func.start)
 }

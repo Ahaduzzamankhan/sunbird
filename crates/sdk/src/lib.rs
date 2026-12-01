@@ -100,6 +100,13 @@ names! {
    }
 }
 
+/// The `tweaks.take` name that shows `count` quick reactions (1 to 20) in
+/// Desktop's message hover bar in place of 3.
+#[must_use]
+pub fn quick_reactions(count: u8) -> String {
+   format!("quick-reactions-{count}")
+}
+
 names! {
    /// API endpoints the host matches by name, for `discord.endpoint.named`.
    Api {

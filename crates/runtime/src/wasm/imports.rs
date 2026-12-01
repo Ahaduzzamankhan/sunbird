@@ -384,6 +384,8 @@ pub fn value_of(chosen: &Chosen) -> settings::Value {
       Chosen::Switch(on) => settings::Value::Switch(*on),
       Chosen::Number(number) => settings::Value::Number(*number),
       Chosen::Text(text) => settings::Value::Text(text.clone()),
+      // WIT has no multiselect, so a list here was saved by a JS plugin of the same name.
+      Chosen::List(_) => settings::Value::None,
    }
 }
 
@@ -458,7 +460,7 @@ impl settings::Host for Guest {
          Control::Text(text) | Control::Secret(text) => settings::Value::Text(text),
          Control::Select { chosen, .. } => settings::Value::Text(chosen),
          Control::Number(number) => settings::Value::Number(number),
-         Control::Button => settings::Value::None,
+         Control::Multi { .. } | Control::Button => settings::Value::None,
       }
    }
 }

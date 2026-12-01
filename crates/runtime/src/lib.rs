@@ -307,11 +307,41 @@ pub enum Control {
       options: Vec<Choice>,
       chosen:  String,
    },
+   /// Any number of options, in the order the plugin listed them.
+   Multi {
+      options: Vec<Choice>,
+      chosen:  Vec<String>,
+   },
    Number(f64),
    Button,
 }
 
-/// One option of a select setting.
+impl Control {
+   /// What picking option `option` sets, a select's value or a multiselect's
+   /// choices with that option toggled.
+   #[must_use]
+   pub fn pick(&self, option: usize) -> Option<Chosen> {
+      match self {
+         Self::Select { options, .. } => {
+            options
+               .get(option)
+               .map(|choice| Chosen::Text(choice.value.clone()))
+         },
+         Self::Multi { options, chosen } => {
+            let value = &options.get(option)?.value;
+            let next = options
+               .iter()
+               .filter(|choice| chosen.contains(&choice.value) != (choice.value == *value))
+               .map(|choice| choice.value.clone())
+               .collect();
+            Some(Chosen::List(next))
+         },
+         Self::Switch(_) | Self::Text(_) | Self::Secret(_) | Self::Number(_) | Self::Button => None,
+      }
+   }
+}
+
+/// One option of a select or multiselect setting.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Choice {
    pub value: String,
@@ -325,6 +355,7 @@ pub enum Chosen {
    Switch(bool),
    Number(f64),
    Text(String),
+   List(Vec<String>),
 }
 
 /// The engine when no other thread holds it, for callers that must not wait.

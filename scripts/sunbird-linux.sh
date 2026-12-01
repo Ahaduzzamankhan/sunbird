@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs Sunbird for Desktop Phoenix on Linux: a launcher that preloads the
 # loader into Discord, and a desktop entry for it. Discord's own files stay
-# untouched, so its updates never undo Sunbird.
+# untouched apart from its desktop entry, so its updates never undo Sunbird.
 #
 #   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh
 #   curl -fsSL https://assets.sunbird.tools/plugins/sunbird-linux.sh | sh -s -- /path/to/Discord.AppImage
@@ -17,12 +17,14 @@ set -eu
 site=${SUNBIRD_SITE:-https://assets.sunbird.tools}
 data=${XDG_DATA_HOME:-$HOME/.local/share}
 home=$data/sunbird
-entry=$data/applications/sunbird.desktop
+# Discord rewrites this entry on every start while it has X-Discord-AppImage.
+entry=$data/applications/com.discord.libdiscord.desktop
+old_entry=$data/applications/sunbird.desktop
 gate_entry=$data/applications/sunbird-gate-only.desktop
 
 if [ "${1:-}" = --uninstall ]; then
    # The login entry Sunbird's settings add (`crates/ui-desktop/src/linux.rs`).
-   rm -rf "$home" "$entry" "$gate_entry" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sunbird.desktop"
+   rm -rf "$home" "$entry" "$old_entry" "$gate_entry" "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/sunbird.desktop"
    echo "Sunbird is uninstalled. Discord itself was not changed."
    exit 0
 fi
@@ -37,7 +39,7 @@ while :; do
    shift
 done
 # A refresh keeps the menu entry starting without the runtime if it did.
-if [ -n "$launcher_only" ] && grep -q '^Exec=.* --no-runtime' "$entry" 2>/dev/null; then
+if [ -n "$launcher_only" ] && grep -qs '^Exec=.* --no-runtime' "$entry" "$old_entry"; then
    no_runtime=1
 fi
 
@@ -221,6 +223,7 @@ fi
 
 exec_args=
 [ -n "$no_runtime" ] && exec_args=" --no-runtime"
+rm -f "$old_entry"
 cat >"$entry" <<EOF
 [Desktop Entry]
 Type=Application

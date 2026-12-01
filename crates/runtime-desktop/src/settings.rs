@@ -211,7 +211,7 @@ pub fn hooked() -> bool {
 /// page 24 over where the entry can't be added.
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    patch_page_visibility(image, ix);
-   if !gpui::locate(image, ix) {
+   if !gpui::locate(ix) {
       return;
    }
    let Some(page_offset) = hook_section(
@@ -286,7 +286,7 @@ fn patch_page_visibility(image: &Image<'static>, ix: &crate::located::LazyIndex<
             );
             continue;
          };
-         let lowered = phoenix_sigs::macos::lowered_guard(cmp).to_le_bytes();
+         let lowered = locate::VisibilityGuard::lowered(cmp).to_le_bytes();
          // SAFETY: one-instruction patch from `prepare`, before Discord's
          // threads run.
          unsafe { image.write_code(guard.cmp, &lowered) }

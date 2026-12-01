@@ -32,6 +32,10 @@ use std::{
       BTreeSet,
    },
    fmt::Write,
+   panic::{
+      self,
+      AssertUnwindSafe,
+   },
    path::{
       Path,
       PathBuf,
@@ -45,10 +49,13 @@ use std::{
       PoisonError,
       Weak,
       atomic::{
+         AtomicBool,
          AtomicU64,
+         AtomicUsize,
          Ordering,
       },
    },
+   thread,
    time::{
       Duration,
       Instant,
@@ -93,6 +100,10 @@ pub const OWNED: u64 = 1 << 63;
 
 /// Thread CPU time instantiation may use.
 const INSTANTIATE_BUDGET: Duration = Duration::from_secs(5);
+
+/// Threads that compile plugins at once on a cold start, at most, which
+/// bounds its peak memory: the 39 bundled plugins peak at 87 MB on 8.
+const COMPILERS: usize = 8;
 
 /// Restarts after a trap, in order. A plugin that traps once more stays off.
 const BACKOFF: [Duration; 3] = [
@@ -356,8 +367,85 @@ fn hash(value: &impl std::hash::Hash) -> u64 {
 }
 
 impl Host {
+   /// Compiles the plugins in `found` whose code isn't cached yet, several at
+   /// once, so [`Self::load_installed`] finds each one cached and starts them
+   /// in order, as closely spaced as on a warm start.
+   fn compile_missing(&self, found: &BTreeMap<String, std::io::Result<Vec<u8>>>) {
+      // Android loads plugins in the library's constructor, under the linker's
+      // lock, which a compiler panic unwinding on another thread would wait on
+      // forever while the constructor waits for that thread.
+      if cfg!(target_os = "android") {
+         return;
+      }
+      // Largest first, so the slowest compile never starts last.
+      let mut plugins = found
+         .iter()
+         .filter_map(|(name, bytes)| Some((name, bytes.as_ref().ok()?)))
+         .collect::<Vec<_>>();
+      plugins.sort_by_key(|(_, bytes)| std::cmp::Reverse(bytes.len()));
+      let threads = thread::available_parallelism()
+         .map_or(1, std::num::NonZero::get)
+         .min(COMPILERS)
+         .min(plugins.len());
+      if threads < 2 {
+         return;
+      }
+      // Without a cache the load loop would compile every plugin again.
+      if let Err(err) = std::fs::create_dir_all(&self.cache) {
+         log::warn!(
+            "wasm: no code cache at {}, compiling plugins one at a time: {err}",
+            self.cache.display()
+         );
+         return;
+      }
+      let next = AtomicUsize::new(0);
+      let unwritable = AtomicBool::new(false);
+      // The threads hash the plugins too, which is all a warm start does here.
+      let work = || {
+         while let Some((name, bytes)) = plugins.get(next.fetch_add(1, Ordering::Relaxed)) {
+            // The load loop turns these away before compiling them.
+            if unwritable.load(Ordering::Relaxed) || vet(name, bytes).is_err() {
+               continue;
+            }
+            let cached = self.cache_path(bytes);
+            if !cached.exists() {
+               // The load loop compiles a plugin that fails or panics here
+               // again, and reports it there after the plugins before it
+               // have started.
+               let built =
+                  panic::catch_unwind(AssertUnwindSafe(|| self.build(name, bytes, &cached)));
+               // A cache that takes no file would have the loop compile
+               // every plugin a second time.
+               if matches!(built, Ok(Ok(_))) && !cached.exists() {
+                  unwritable.store(true, Ordering::Relaxed);
+               }
+            }
+         }
+      };
+      thread::scope(|scope| {
+         for _ in 0..threads {
+            // A thread the OS refuses leaves its share to the others, or to
+            // the load loop.
+            if let Err(err) = thread::Builder::new()
+               .name("sunbird-wasm-compile".to_owned())
+               .spawn_scoped(scope, work)
+            {
+               log::warn!("wasm: could not start a compile thread: {err}");
+            }
+         }
+      });
+   }
+
    /// Compiles `bytes`, or loads the cached code for them.
    fn compile(&self, name: &str, bytes: &[u8]) -> Result<Component, WasmError> {
+      let cached = self.cache_path(bytes);
+      self
+         .cached(name, &cached)
+         .map_or_else(|| self.build(name, bytes, &cached), Ok)
+   }
+
+   /// Where the code compiled from `bytes` is cached.
+   fn cache_path(&self, bytes: &[u8]) -> PathBuf {
       let mut file = sha2::Sha256::digest(bytes)
          .iter()
          .fold(String::new(), |mut file, byte| {
@@ -365,12 +453,27 @@ impl Host {
             file
          });
       file.push_str(".cwasm");
-      let cached = self.cache.join(file);
+      self.cache.join(file)
+   }
+
+   /// The code cached at `cached`. One that exists and won't load is logged,
+   /// since every launch then compiles it again.
+   fn cached(&self, name: &str, cached: &Path) -> Option<Component> {
       // SAFETY: the cache directory is keyed by this engine's compatibility
       // hash and only this process writes `.cwasm` files into it.
-      if let Ok(component) = unsafe { Component::deserialize_file(&self.engine, &cached) } {
-         return Ok(component);
+      match unsafe { Component::deserialize_file(&self.engine, cached) } {
+         Ok(component) => Some(component),
+         Err(err) => {
+            if cached.exists() {
+               log::warn!("wasm: cached code for {name} did not load, compiling again: {err:#}");
+            }
+            None
+         },
       }
+   }
+
+   /// Compiles `bytes` and caches the code at `cached`.
+   fn build(&self, name: &str, bytes: &[u8], cached: &Path) -> Result<Component, WasmError> {
       let started = Instant::now();
       let component = Component::new(&self.engine, bytes).map_err(|err| {
          WasmError::Compile {
@@ -381,7 +484,7 @@ impl Host {
       log::info!("wasm: compiled {name} in {:?}", started.elapsed());
       if let Ok(code) = component.serialize()
          && std::fs::create_dir_all(&self.cache).is_ok()
-         && let Err(err) = crate::atomic_file::replace(&cached, &code)
+         && let Err(err) = crate::atomic_file::replace(cached, &code)
       {
          log::warn!("wasm: could not cache {name}: {err}");
       }
@@ -418,19 +521,7 @@ impl Host {
       name: &str,
       bytes: &[u8],
    ) -> Result<(Manifest, Component, BTreeSet<Permission>), WasmError> {
-      let manifest = manifest(bytes).ok_or_else(|| {
-         WasmError::Manifest {
-            name: name.to_owned(),
-         }
-      })?;
-      if let Some(min) = &manifest.min_sunbird
-         && crate::update::outdated(min)
-      {
-         return Err(WasmError::TooOld {
-            name: name.to_owned(),
-            min:  min.clone(),
-         });
-      }
+      let manifest = vet(name, bytes)?;
       let component = self.compile(name, bytes)?;
       let grants = self.grants(name, &component)?;
       let pre = self.linker.instantiate_pre(&component).map_err(|err| {
@@ -652,6 +743,11 @@ impl Host {
          };
          found.insert(name.to_owned(), std::fs::read(&path));
       }
+      let mut saved = SavedChoices::read(choices_path);
+      // No plugin starts without its choices, so none is compiled for nothing.
+      if saved.is_ok() {
+         self.compile_missing(&found);
+      }
       let mut names = Vec::new();
       for (name, bytes) in found {
          let loaded = bytes
@@ -661,7 +757,18 @@ impl Host {
                   message: err.to_string(),
                }
             })
-            .and_then(|bytes| self.load(&name, bytes, choices(choices_path, &name)?));
+            .and_then(|bytes| {
+               let choices = saved
+                  .as_mut()
+                  .map(|saved| saved.take(&name))
+                  .map_err(|message| {
+                     WasmError::Start {
+                        name:    name.clone(),
+                        message: message.clone(),
+                     }
+                  })?;
+               self.load(&name, bytes, choices)
+            });
          match loaded {
             Ok(()) => names.push(name),
             Err(err) => log::error!("{err}, loading the other plugins"),
@@ -899,7 +1006,7 @@ pub struct Choices {
    chosen:  BTreeMap<String, Chosen>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Default, serde::Deserialize)]
 struct SavedChoices {
    #[serde(default)]
    disabled: BTreeSet<String>,
@@ -909,34 +1016,52 @@ struct SavedChoices {
    settings: BTreeMap<String, BTreeMap<String, Chosen>>,
 }
 
-/// Plugin `name`'s entry in the choices file the JS engine keeps. A file that
-/// exists but can't be read is an error, and one that doesn't parse gets the
-/// defaults, as in the JS engine.
+impl SavedChoices {
+   /// The choices file the JS engine keeps. A file that exists but can't be
+   /// read is an error, and one that doesn't parse gets the defaults, as in
+   /// the JS engine.
+   fn read(path: &Path) -> Result<Self, String> {
+      match std::fs::read(path) {
+         Ok(bytes) => {
+            Ok(serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+               log::warn!(
+                  "wasm: {} does not parse, plugins get their defaults: {err}",
+                  path.display()
+               );
+               Self::default()
+            }))
+         },
+         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+         Err(err) => Err(format!("{}: {err}", path.display())),
+      }
+   }
+
+   /// Takes plugin `name`'s entry.
+   fn take(&mut self, name: &str) -> Choices {
+      let enabled = if self.disabled.contains(name) {
+         Some(false)
+      } else if self.enabled.contains(name) {
+         Some(true)
+      } else {
+         None
+      };
+      Choices {
+         enabled,
+         chosen: self.settings.remove(name).unwrap_or_default(),
+      }
+   }
+}
+
+/// Plugin `name`'s entry in the choices file the JS engine keeps.
 pub fn choices(path: &Path, name: &str) -> Result<Choices, WasmError> {
-   let bytes = match std::fs::read(path) {
-      Ok(bytes) => bytes,
-      Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Choices::default()),
-      Err(err) => {
-         return Err(WasmError::Start {
-            name:    name.to_owned(),
-            message: format!("{}: {err}", path.display()),
-         });
-      },
-   };
-   let Ok(mut saved) = serde_json::from_slice::<SavedChoices>(&bytes) else {
-      return Ok(Choices::default());
-   };
-   let enabled = if saved.disabled.contains(name) {
-      Some(false)
-   } else if saved.enabled.contains(name) {
-      Some(true)
-   } else {
-      None
-   };
-   Ok(Choices {
-      enabled,
-      chosen: saved.settings.remove(name).unwrap_or_default(),
-   })
+   SavedChoices::read(path)
+      .map(|mut saved| saved.take(name))
+      .map_err(|message| {
+         WasmError::Start {
+            name: name.to_owned(),
+            message,
+         }
+      })
 }
 
 /// What a component would be granted as plugin `name`.
@@ -978,6 +1103,25 @@ pub fn grants_of(name: &str, bytes: &[u8]) -> Result<Permissions, WasmError> {
 #[must_use]
 pub fn version_of(bytes: &[u8]) -> Option<String> {
    manifest(bytes)?.version
+}
+
+/// The manifest of `bytes`, or why this Sunbird can't run them as plugin
+/// `name`.
+fn vet(name: &str, bytes: &[u8]) -> Result<Manifest, WasmError> {
+   let manifest = manifest(bytes).ok_or_else(|| {
+      WasmError::Manifest {
+         name: name.to_owned(),
+      }
+   })?;
+   if let Some(min) = &manifest.min_sunbird
+      && crate::update::outdated(min)
+   {
+      return Err(WasmError::TooOld {
+         name: name.to_owned(),
+         min:  min.clone(),
+      });
+   }
+   Ok(manifest)
 }
 
 /// Reads the `sunbird:manifest` custom section, which the core module carries

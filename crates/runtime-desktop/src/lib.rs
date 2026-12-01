@@ -8,6 +8,7 @@ mod accessories;
 mod avatar_viewer;
 mod badges;
 mod cache;
+mod call_buttons;
 mod call_idle;
 mod channels;
 mod client_commands;
@@ -41,6 +42,7 @@ mod modal;
 mod notices;
 mod onboarding;
 mod os;
+mod reactions;
 mod ready;
 mod recovery;
 #[cfg(windows)]
@@ -332,8 +334,6 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("context_menu", || context_menu::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("client_commands", || client_commands::install(&image, &ix));
-   // Before accessories hooks `MessageRow::render`, whose prologue the header
-   // locators check.
    let header = X86_CODE.then(|| headers::locate(&image, &ix));
    feature("accessories", || accessories::install(&image, &ix));
    feature("members", || members::install(&image, &ix));
@@ -343,14 +343,14 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("message", || message::install(&ix));
    } else {
       #[cfg(arm64_desktop)]
-      feature("headers", || headers::arm64::install(&image));
+      feature("headers", || headers::arm64::install(&image, &ix));
    }
    feature("counts", || counts::install(&image, &ix));
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
-   feature("composer", || composer::install(&image));
+   feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
    feature("user_panel", || user_panel::install(&image, &ix));
    if X86_CODE {
@@ -359,11 +359,13 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("spotify", || spotify::install(&ix));
    feature("sidebar", || sidebar::install(&image, &ix));
    feature("forward", || forward::install(&ix));
+   feature("reactions", || reactions::install(&ix));
    feature("toolbar", || toolbar::install(&image, &ix));
    feature("badges", || badges::install(&image, &ix));
    feature("emoji", || emoji::install(&image, &ix));
    feature("sticker", || sticker::install(&image, &ix));
    feature("stream", || stream::install(&image, &ix));
+   feature("call_buttons", || call_buttons::install(&image, &ix));
    feature("call_idle_dm", || call_idle::install_dm(&image, &ix));
    feature("call_idle_afk", || call_idle::install_guild_afk(&image, &ix));
    feature("gpui_font", || gpui_font::install(&image, &ix));
@@ -392,24 +394,22 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       feature("ready", || ready::install(&image, &ix));
       #[cfg(arm64_desktop)]
       feature("direct_calls", || route_direct_calls(&image));
-      discord::install(&image);
+      discord::install(&image, &ix);
       critical(
          "discord",
          require(discord::hooked(), "the HTTP transport is not hooked"),
       );
-      feature("gateway_send", || gateway_send::install(&image));
+      feature("gateway_send", || gateway_send::install(&image, &ix));
       feature("optimistic_delete", || {
          accessories::install_optimistic_delete(&image, &ix);
       });
    }
    #[cfg(arm64_desktop)]
-   feature("message_writer", || message::writer::install(&image));
+   feature("message_writer", || message::writer::install(&ix));
    health::log_summary();
    located::save();
    // The indexes are tens of MB and nothing reads them after startup.
    drop(ix);
-   phoenix_sigs::desktop::release_call_index();
-   phoenix_hook::arm64::release_ref_index();
    *PREPARED.lock().unwrap_or_else(PoisonError::into_inner) = Some((image, registry?));
    Ok(())
 }
@@ -450,8 +450,9 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
    let started = (|| {
       let image = phoenix_runtime::target()?;
       let registry = phoenix_runtime::hook(&image)?;
-      discord::install(&image);
-      gateway_send::install(&image);
+      let ix = located::LazyIndex::new(&image);
+      discord::install(&image, &ix);
+      gateway_send::install(&image, &ix);
       phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled)
    })();
    // Without a runtime `started` never runs, so the offer to update is made
@@ -479,7 +480,7 @@ fn open_access_gate(
    let allowed = if X86_CODE {
       &ALLOWED[..]
    } else {
-      &phoenix_sigs::macos::NO_GATE[..]
+      &phoenix_sigs::locate::NO_GATE[..]
    };
    let access = located::ACCESS_GATE
       .get(ix)
@@ -502,38 +503,24 @@ fn open_access_gate(
 /// macOS the webview stacking hCaptcha needs.
 fn open_gate_extras(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
    if X86_CODE {
-      health::feature("notification_gate", || open_notification_gate(image));
+      health::feature("notification_gate", || open_notification_gate(image, ix));
    } else {
       health::feature("notification_gate", || close_enforced(image, ix));
       // Linux's webviews have no frame to order under.
       #[cfg(target_os = "macos")]
-      health::feature("webview_pages", || keep_pages_over_frame(image));
+      health::feature("webview_pages", || keep_pages_over_frame(image, ix));
    }
 }
 
-/// Makes macOS's `client_access::enforced` answer false. `push_access` asks it
-/// without the access function and drops every message alert for a gated
+/// Makes arm64's `client_access::enforced` answer false. `push_access` asks
+/// it without the access function and drops every message alert for a gated
 /// account, notifications and their sounds included.
-#[cfg_attr(
-   not(target_os = "linux"),
-   expect(
-      unused_variables,
-      reason = "macOS reads `enforced` off the access read"
-   )
-)]
 fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
-   // Linux's access read doesn't call `enforced`, which is found by shape.
-   #[cfg(target_os = "linux")]
-   let enforced = located::get("locate::elf_access_enforced", || {
-      phoenix_sigs::locate::elf_access_enforced(ix).map(|func| func.start)
-   });
-   #[cfg(not(target_os = "linux"))]
-   let enforced = located::get("macos::access_enforced", || {
-      phoenix_sigs::macos::access_read(image)
-         .and_then(|read| phoenix_sigs::macos::access_enforced(image, read))
+   let enforced = located::get("locate::access_enforced", || {
+      phoenix_sigs::locate::access_enforced(ix).map(|func| func.start)
    });
    // SAFETY: as for the access function in `open_access_gate`.
-   match enforced.map(|at| unsafe { image.write_code(at, &phoenix_sigs::macos::NOT_ENFORCED) }) {
+   match enforced.map(|at| unsafe { image.write_code(at, &phoenix_sigs::locate::RETURN_FALSE) }) {
       Ok(Ok(())) => log::info!("access gate: not enforced, message alerts are on"),
       Ok(Err(err)) => log::error!("access gate: {err}"),
       Err(err) => log::warn!("access gate: {err}, message alerts stay off"),
@@ -544,9 +531,9 @@ fn close_enforced(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
 /// interactive modals like hCaptcha (release builds ignore
 /// `LIBDISCORD_MAC_PAGES_OVER_FRAME`).
 #[cfg(target_os = "macos")]
-fn keep_pages_over_frame(image: &Image<'static>) {
+fn keep_pages_over_frame(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
    let func = match located::get("macos::pages_under_frame", || {
-      phoenix_sigs::macos::pages_under_frame(image)
+      phoenix_sigs::locate::macos::pages_under_frame(ix)
    }) {
       Ok(func) => func,
       Err(err) => {
@@ -555,7 +542,7 @@ fn keep_pages_over_frame(image: &Image<'static>) {
       },
    };
    // SAFETY: Discord's own code, written from the constructor before it runs.
-   match unsafe { image.write_code(func, &phoenix_sigs::macos::PAGES_OVER_FRAME) } {
+   match unsafe { image.write_code(func, &phoenix_sigs::locate::RETURN_FALSE) } {
       Ok(()) => log::info!("webview: pages_under_frame disabled @ {func:#x}"),
       Err(err) => log::error!("webview pages_under_frame: {err}"),
    }
@@ -591,13 +578,13 @@ fn route_direct_calls(image: &Image<'static>) {
 /// Makes the `surfaces` notification provider decline message alerts, which it
 /// claims and returns empty on a gated client, so the planner's fallback builds
 /// the real one. The x86 counterpart of macOS's [`close_enforced`].
-fn open_notification_gate(image: &Image<'static>) {
+fn open_notification_gate(image: &Image<'static>, ix: &located::LazyIndex<'_>) {
    let decline: &[u8] = match phoenix_hook::x86::Abi::of(image) {
       phoenix_hook::x86::Abi::SysV => &[0x31, 0xC0, 0xC3],
       phoenix_hook::x86::Abi::Win64 => &[0x31, 0xC0, 0x90],
    };
-   let gate = match crate::located::get("desktop::notification_gate", || {
-      phoenix_sigs::desktop::notification_gate(image)
+   let gate = match crate::located::get("locate::notification_gate", || {
+      phoenix_sigs::locate::notification_gate(ix)
    }) {
       Ok(gate) => gate,
       Err(err) => {
@@ -813,6 +800,10 @@ impl Platform for Desktop {
          Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),
          Tweak::SpotifyKeepActivityWhenIdle => Hold::Spotify(spotify::Tweak::IdleActivity),
          Tweak::UnlockStreamQuality => Hold::StreamQuality,
+         Tweak::QuickReactions(count) if (1..=reactions::MOST).contains(&count) => {
+            Hold::QuickReactions(count)
+         },
+         Tweak::QuickReactions(_) => return Err(UiRefusal::Failed),
          Tweak::NoHaptics => return Err(UiRefusal::NotOnThisPlatform),
       };
       holds::take(plugin, hold)
@@ -821,10 +812,12 @@ impl Platform for Desktop {
    }
 
    fn hide(&self, plugin: &str, id: &str) -> Result<Holding, UiRefusal> {
-      if id != "composer.gift" {
-         return Err(UiRefusal::NotOnThisPlatform);
-      }
-      holds::take(plugin, Hold::HiddenGift)
+      let hold = match id {
+         "composer.gift" => Hold::HiddenGift,
+         "dm.call" => Hold::HiddenCalls,
+         _ => return Err(UiRefusal::NotOnThisPlatform),
+      };
+      holds::take(plugin, hold)
          .map(Holding::Hidden)
          .ok_or(UiRefusal::NotFoundInThisBuild)
    }
