@@ -73,7 +73,7 @@ jobs:
       - name: Tests
         run: >
           cargo +stable-x86_64-pc-windows-msvc test --locked --profile dev-fast
-          -p phoenix-hook -p phoenix-sigs -p phoenix-runtime
+          -p phoenix-hook -p phoenix-sigs -p phoenix-rpc -p phoenix-runtime
           -p phoenix-runtime-desktop -p phoenix-ui-desktop -p phoenix-loader
           -p phoenix-inject -p phoenix-wire -p phoenix-ui-mobile
           -p phoenix-themes
@@ -103,7 +103,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: >
           cargo +stable-x86_64-pc-windows-msvc clippy --locked --all-targets
-          -p phoenix-hook -p phoenix-sigs -p phoenix-runtime
+          -p phoenix-hook -p phoenix-sigs -p phoenix-rpc -p phoenix-runtime
           -p phoenix-runtime-desktop -p phoenix-ui-desktop -p phoenix-loader
           -p phoenix-inject -p phoenix-wire -p phoenix-ui-mobile
           -p phoenix-themes -- -D warnings
