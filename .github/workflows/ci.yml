@@ -43,9 +43,31 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
-      - env:
+      - name: Clippy
+        run: >
+          cargo +stable-x86_64-pc-windows-msvc clippy --locked --all-targets
+          -p phoenix-hook -p phoenix-sigs -p phoenix-runtime
+          -p phoenix-runtime-desktop -p phoenix-ui-desktop -p phoenix-loader
+          -p phoenix-inject -p phoenix-wire -p phoenix-ui-mobile
+          -p phoenix-themes -- -D warnings
+      - name: Tests
+        run: >
+          cargo +stable-x86_64-pc-windows-msvc test --locked --release
+          -p phoenix-hook -p phoenix-sigs -p phoenix-runtime
+          -p phoenix-runtime-desktop -p phoenix-ui-desktop -p phoenix-loader
+          -p phoenix-inject -p phoenix-wire -p phoenix-ui-mobile
+          -p phoenix-themes
+      - name: Release build
+        env:
           RUSTFLAGS: -C target-feature=+crt-static
         run: cargo +stable-x86_64-pc-windows-msvc build --locked --release -p phoenix-loader -p phoenix-inject
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x86_64-ci
+          path: |
+            target/release/phoenix.dll
+            target/release/phoenix-inject.exe
+          if-no-files-found: error
 
   wit:
     name: WIT Compatibility
