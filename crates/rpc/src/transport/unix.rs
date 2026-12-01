@@ -9,7 +9,6 @@ use std::{
    },
    os::unix::{
       fs::{
-         FileTypeExt,
          MetadataExt,
          PermissionsExt,
       },
@@ -52,14 +51,10 @@ impl Listener {
          }
          for index in 0..ENDPOINTS {
             let path = dir.join(format!("discord-ipc-{index}"));
-            let mut bound = UnixListener::bind(&path);
-            // Clear a socket a crash left behind, but only one nothing accepts
-            // on and only if it is a socket. A live endpoint keeps its name.
-            let stale = matches!(&bound, Err(err) if err.kind() == io::ErrorKind::AddrInUse);
-            if stale && is_socket(&path) && UnixStream::connect(&path).is_err() {
-               let _ = fs::remove_file(&path);
-               bound = UnixListener::bind(&path);
-            }
+            // An occupied socket may still be live when its accept queue is
+            // full. Connection failures are not proof that it is stale.
+            // Skip it rather than blocking or unlinking another process's endpoint.
+            let bound = UnixListener::bind(&path);
             match bound {
                Ok(listener) => {
                   // Other local users must not drive this process's presence.
@@ -117,10 +112,6 @@ impl Drop for Listener {
 fn identity(path: &Path) -> Option<(u64, u64)> {
    let meta = fs::symlink_metadata(path).ok()?;
    Some((meta.dev(), meta.ino()))
-}
-
-fn is_socket(path: &Path) -> bool {
-   fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 /// Discord's order: the user's runtime directory, then the temp directories.
@@ -274,18 +265,18 @@ mod tests {
    }
 
    #[test]
-   fn a_socket_left_by_a_crash_is_replaced() {
+   fn an_unresponsive_socket_is_skipped_without_unlinking_it() {
       let dir = temp_dir("stale");
       let path = dir.join("discord-ipc-0");
       let socket = UnixListener::bind(&path).expect("bind a socket to leave behind");
-      // SAFETY: the test owns this descriptor and only closes it, so the file
-      // stays behind with no listener, which is what a crashed client leaves.
+      // SAFETY: the test owns this descriptor and only closes it, leaving the
+      // socket path behind without a listener.
       unsafe { libc::close(socket.into_raw_fd()) };
 
       let listener =
-         Listener::bind_in(std::slice::from_ref(&dir)).expect("bind over the stale socket");
-      assert!(listener.endpoint().ends_with("discord-ipc-0"));
-      connect(listener.endpoint()).expect("the replaced endpoint accepts a client");
+         Listener::bind_in(std::slice::from_ref(&dir)).expect("skip the occupied socket");
+      assert!(listener.endpoint().ends_with("discord-ipc-1"));
+      assert!(path.exists(), "the occupied socket path was unlinked");
    }
 
    #[test]
