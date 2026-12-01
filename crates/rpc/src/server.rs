@@ -22,10 +22,7 @@ use std::{
          Ordering,
       },
    },
-   time::{
-      Duration,
-      Instant,
-   },
+   time::Duration,
 };
 
 use serde_json::Value;
@@ -238,10 +235,7 @@ fn read_handshake(
 ) -> Result<protocol::Handshake, Close> {
    // One deadline for the frame: a client that sends a byte and stops must not
    // hold the slot.
-   let mut reader = Bounded {
-      stream,
-      deadline: Instant::now() + timeout,
-   };
+   let mut reader = transport::Bounded::new(stream, timeout);
    let frame = match frame::read(&mut reader) {
       Ok(Some(frame)) => frame,
       Ok(None) => return Err(Close::invalid_payload("the connection ended")),
@@ -259,32 +253,6 @@ fn read_handshake(
       return Err(Close::invalid_payload("the first frame was not a handshake"));
    }
    protocol::parse_handshake(&frame.payload)
-}
-
-/// Reads that stop at one deadline, so a partial handshake cannot hold a slot.
-struct Bounded<'a> {
-   stream:   &'a mut dyn transport::Stream,
-   deadline: Instant,
-}
-
-impl io::Read for Bounded<'_> {
-   fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-      let remaining = self.deadline.saturating_duration_since(Instant::now());
-      if remaining.is_zero() {
-         return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the handshake timed out",
-         ));
-      }
-      match self.stream.wait_readable(remaining) {
-         Ok(true) => self.stream.read(buffer),
-         Ok(false) => Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "the handshake timed out",
-         )),
-         Err(err) => Err(err),
-      }
-   }
 }
 
 fn dispatch(
@@ -739,6 +707,10 @@ mod tests {
    impl transport::Stream for OneByte {
       fn wait_readable(&mut self, _timeout: Duration) -> io::Result<bool> {
          Ok(!self.sent)
+      }
+
+      fn peer(&self) -> io::Result<(u32, u32)> {
+         Ok((0, 0))
       }
    }
 

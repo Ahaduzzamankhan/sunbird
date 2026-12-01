@@ -262,14 +262,16 @@ pub fn refresh_presence() {
    let local = match crate::client_commands::run(r#"{"type":"get_local_presence"}"#) {
       Ok(local) => local,
       Err(err) => {
-         log::debug!("rpc: local presence unavailable: {err:?}");
+         log::warn!("rpc: local presence unavailable: {err:?}");
          return;
       }
    };
    let Ok(reply) = serde_json::from_str::<serde_json::Value>(&local) else {
+      log::warn!("rpc: the local presence reply is not JSON");
       return;
    };
    let Some(presence) = reply.get("ok") else {
+      log::warn!("rpc: the local presence reply has no presence");
       return;
    };
    let request = serde_json::json!({
@@ -278,8 +280,8 @@ pub fn refresh_presence() {
    })
    .to_string();
    match crate::client_commands::run(&request) {
-      Ok(_) => log::info!("rpc: published the client presence"),
-      Err(err) => log::debug!("rpc: presence publish did not run: {err:?}"),
+      Ok(_) => log::debug!("rpc: published the client presence"),
+      Err(err) => log::warn!("rpc: presence publish did not run: {err:?}"),
    }
 }
 
@@ -326,9 +328,9 @@ fn presence_frame(text: &str) -> Option<String> {
 }
 
 /// The client's own activity for an application carries the asset ids its
-/// profile card draws, so it wins over the raw RPC entry. A raw entry is only
-/// added for an application the client has not applied, such as when the
-/// mirror is unavailable.
+/// profile card draws, so keep those ids while the raw RPC entry supplies the
+/// current details and timestamps. An application the client has not applied
+/// is added whole.
 fn merge_activities(
    mut base: Vec<serde_json::Value>,
    rpc: &[serde_json::Value],
@@ -337,17 +339,38 @@ fn merge_activities(
       let application = activity
          .get("application_id")
          .and_then(serde_json::Value::as_str);
-      let known = application.is_some_and(|application| {
-         base.iter().any(|existing| {
+      let Some(index) = application.and_then(|application| {
+         base.iter().position(|existing| {
             existing
                .get("application_id")
                .and_then(serde_json::Value::as_str)
                == Some(application)
          })
-      });
-      if !known {
+      }) else {
          base.push(activity.clone());
+         continue;
+      };
+      let resolved = base[index].get("assets").cloned();
+      let mut merged = activity.clone();
+      if let (Some(assets), Some(serde_json::Value::Object(resolved))) = (
+         merged
+            .get_mut("assets")
+            .and_then(serde_json::Value::as_object_mut),
+         resolved,
+      ) {
+         for key in ["large_image", "small_image"] {
+            let keyed = assets
+               .get(key)
+               .and_then(serde_json::Value::as_str)
+               .is_some_and(|value| !value.bytes().all(|byte| byte.is_ascii_digit()));
+            if keyed
+               && let Some(id) = resolved.get(key)
+            {
+               assets.insert(key.to_owned(), id.clone());
+            }
+         }
       }
+      base[index] = merged;
    }
    base
 }
@@ -534,22 +557,29 @@ mod tests {
    use super::merge_activities;
 
    #[test]
-   fn keeps_the_clients_resolved_activity() {
+   fn keeps_the_resolved_assets_with_the_new_activity() {
       let base = vec![json!({
          "application_id": "1",
          "name": "App",
          "type": 0,
-         "assets": { "large_image": "1551726612939014206" },
+         "details": "Older",
+         "assets": {
+            "large_image": "1551726612939014206",
+            "small_image": "1551726612939014207",
+         },
       })];
       let rpc = vec![json!({
          "application_id": "1",
          "name": "App",
          "type": 0,
-         "assets": { "large_image": "freebuff" },
+         "details": "Newer",
+         "assets": { "large_image": "freebuff", "small_image": "badge" },
       })];
       let merged = merge_activities(base, &rpc);
       assert_eq!(merged.len(), 1);
+      assert_eq!(merged[0]["details"], "Newer");
       assert_eq!(merged[0]["assets"]["large_image"], "1551726612939014206");
+      assert_eq!(merged[0]["assets"]["small_image"], "1551726612939014207");
    }
 
    #[test]

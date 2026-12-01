@@ -282,7 +282,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    // Phoenix starts its own RPC server later in this process. Applications try
    // discord-ipc-0 before any other endpoint, so claim it here, while the
    // loader still runs ahead of Discord's code.
-   match phoenix_rpc::prebind() {
+   match phoenix_rpc::transport::prebind() {
       Ok(endpoint) => log::info!("rpc: reserved {endpoint}"),
       Err(err) => log::info!("rpc: {err}, only phoenix's endpoint answers local apps"),
    }
@@ -988,7 +988,7 @@ impl Platform for Desktop {
       let Some(state) = phoenix_runtime::state() else {
          // Nothing will serve the prebound endpoint: give the name back rather
          // than let an app connect and wait for a `READY` that never comes.
-         phoenix_rpc::release_prebound();
+         phoenix_rpc::transport::release_prebound();
          return;
       };
       let _ = std::fs::create_dir_all(state.plugins_dir());

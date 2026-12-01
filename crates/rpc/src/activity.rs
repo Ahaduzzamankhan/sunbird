@@ -215,38 +215,30 @@ impl Activity {
    /// Discord, when the platform could look it up.
    #[must_use]
    pub fn presence(&self, client_id: &str, name: Option<String>) -> Value {
-      let name = name
-         .or_else(|| self.name.clone())
-         .unwrap_or_else(|| client_id.to_owned());
-      let Ok(mut value) = serde_json::to_value(self) else {
-         return serde_json::json!({
-            "application_id": client_id,
-            "name": name,
-            "type": 0,
-            "instance": false,
-         });
+      let mut activity = self.clone();
+      if let Some(timestamps) = &mut activity.timestamps {
+         timestamps.start = timestamps.start.map(milliseconds);
+         timestamps.end = timestamps.end.map(milliseconds);
+      }
+      let mut map = match serde_json::to_value(activity) {
+         Ok(Value::Object(map)) => map,
+         _ => serde_json::Map::new(),
       };
-      let Some(map) = value.as_object_mut() else {
-         return serde_json::json!({
-            "application_id": client_id,
-            "name": name,
-            "type": 0,
-            "instance": false,
-         });
-      };
-      map.insert("application_id".to_owned(), Value::String(client_id.to_owned()));
-      map.insert("name".to_owned(), Value::String(name));
+      map.insert(
+         "application_id".to_owned(),
+         Value::String(client_id.to_owned()),
+      );
+      map.insert(
+         "name".to_owned(),
+         Value::String(
+            name.or_else(|| self.name.clone())
+               .unwrap_or_else(|| client_id.to_owned()),
+         ),
+      );
       map.entry("type".to_owned()).or_insert_with(|| Value::from(0));
       map.entry("instance".to_owned())
          .or_insert_with(|| Value::Bool(false));
-      if let Some(timestamps) = map.get_mut("timestamps").and_then(Value::as_object_mut) {
-         for key in ["start", "end"] {
-            if let Some(value) = timestamps.get(key).and_then(Value::as_i64) {
-               timestamps.insert(key.to_owned(), Value::from(milliseconds(value)));
-            }
-         }
-      }
-      value
+      Value::Object(map)
    }
 }
 

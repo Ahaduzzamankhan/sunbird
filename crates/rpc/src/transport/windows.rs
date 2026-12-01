@@ -92,7 +92,7 @@ unsafe extern "system" {
       written: *mut u32,
       overlapped: *mut c_void,
    ) -> i32;
-   fn FlushFileBuffers(handle: Handle) -> i32;
+   fn GetNamedPipeServerProcessId(pipe: Handle, pid: *mut u32) -> i32;
    fn CloseHandle(handle: Handle) -> i32;
    fn GetLastError() -> u32;
 }
@@ -308,15 +308,23 @@ impl Write for Connection {
    }
 
    fn flush(&mut self) -> io::Result<()> {
-      // SAFETY: the handle is a connected pipe this connection owns.
-      if unsafe { FlushFileBuffers(self.handle) } == 0 {
-         return Err(io::Error::last_os_error());
-      }
+      // WriteFile already put the bytes in the pipe. FlushFileBuffers waits
+      // for the client to read them, which lets a stalled client hold the
+      // handshake slot during a timeout rejection.
       Ok(())
    }
 }
 
 impl super::Stream for Connection {
+   fn peer(&self) -> io::Result<(u32, u32)> {
+      let mut pid = 0;
+      // SAFETY: the handle is a connected pipe and `pid` is a valid out slot.
+      if unsafe { GetNamedPipeServerProcessId(self.handle, &raw mut pid) } == 0 {
+         return Err(io::Error::last_os_error());
+      }
+      Ok((0, pid))
+   }
+
    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
       let deadline = Instant::now() + timeout;
       loop {

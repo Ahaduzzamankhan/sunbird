@@ -4,7 +4,7 @@
 //! `discord-ipc-{0..9}`: a named pipe on Windows, a Unix domain socket under
 //! `XDG_RUNTIME_DIR`, `TMPDIR`, `TMP`, `TEMP` or `/tmp` elsewhere. They
 //! handshake with their application id and send `SET_ACTIVITY`. This crate
-//! serves that endpoint and hands each validated activity to a [`Sink`], which
+//! serves that endpoint and hands each validated activity to a [`server::Sink`], which
 //! publishes it through Phoenix.
 //!
 //! Served: the handshake and `READY`, `SET_ACTIVITY` and clearing it, `PING`
@@ -24,29 +24,3 @@ pub mod frame;
 pub mod protocol;
 pub mod server;
 pub mod transport;
-
-pub use activity::{
-   Activity,
-   Assets,
-   Button,
-   Invalid,
-   Party,
-   Secrets,
-   Timestamps,
-};
-pub use frame::{
-   Frame,
-   MAX_FRAME_LEN,
-   Opcode,
-};
-pub use protocol::Close;
-pub use server::{
-   Config,
-   ReadyUser,
-   Server,
-   Sink,
-};
-pub use transport::{
-   prebind,
-   release_prebound,
-};

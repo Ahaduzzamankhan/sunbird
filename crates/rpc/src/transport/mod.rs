@@ -7,7 +7,10 @@ use std::{
       Mutex,
       PoisonError,
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 #[cfg(unix)]
@@ -27,6 +30,44 @@ pub trait Stream: io::Read + io::Write + Send {
    /// Waits up to `timeout` for at least one readable byte, so a client that
    /// connects and says nothing cannot hold a slot forever.
    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool>;
+
+   /// The peer's `(uid, pid)`. The server refuses another user and the mirror
+   /// checks that the host endpoint belongs to this process.
+   fn peer(&self) -> io::Result<(u32, u32)>;
+}
+
+/// Reads that stop at one deadline, so a peer that stalls mid-frame cannot
+/// hold the caller. Both the handshake and a command reply go through it.
+pub struct Bounded<'a> {
+   stream:  &'a mut dyn Stream,
+   started: Instant,
+   timeout: Duration,
+}
+
+impl<'a> Bounded<'a> {
+   #[must_use]
+   pub fn new(stream: &'a mut dyn Stream, timeout: Duration) -> Self {
+      Self {
+         stream,
+         started: Instant::now(),
+         timeout,
+      }
+   }
+}
+
+impl io::Read for Bounded<'_> {
+   fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+      let remaining = self.timeout.saturating_sub(self.started.elapsed());
+      // `poll` says nothing ready at the deadline as well as an error, so both
+      // read as a timeout here.
+      if remaining.is_zero() || !self.stream.wait_readable(remaining)? {
+         return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the peer did not answer in time",
+         ));
+      }
+      self.stream.read(buffer)
+   }
 }
 
 /// The endpoint reserved before the host starts its own RPC server.

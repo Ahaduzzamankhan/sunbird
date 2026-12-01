@@ -1,7 +1,10 @@
 //! A small protocol-level client, the equivalent of an application using
 //! Discord's RPC libraries. The integration tests drive the server with it.
 
-use std::io;
+use std::{
+   io,
+   time::Duration,
+};
 
 use serde_json::Value;
 
@@ -14,19 +17,35 @@ use crate::{
    protocol,
    transport::{
       self,
+      Bounded,
       Stream,
    },
 };
 
 pub struct Client {
-   stream: Box<dyn Stream>,
+   stream:  Box<dyn Stream>,
+   /// How long a reply may take. `None` waits forever, which is right for a
+   /// test and wrong for a worker that must not stall behind its host.
+   timeout: Option<Duration>,
 }
 
 impl Client {
    pub fn connect(endpoint: &str) -> io::Result<Self> {
       Ok(Self {
-         stream: transport::connect(endpoint)?,
+         stream:  transport::connect(endpoint)?,
+         timeout: None,
       })
+   }
+
+   /// Gives up on a reply after `timeout`, so a host that accepts a command and
+   /// stops answering cannot hold the caller.
+   pub fn set_reply_timeout(&mut self, timeout: Duration) {
+      self.timeout = Some(timeout);
+   }
+
+   /// The process on the other end, for a host that must be this process.
+   pub fn peer_pid(&self) -> io::Result<u32> {
+      self.stream.peer().map(|(_, pid)| pid)
    }
 
    /// Sends the documented handshake and returns the `READY` dispatch.
@@ -40,7 +59,8 @@ impl Client {
       self.recv_frame()
    }
 
-   /// Sends a command with a fresh nonce and returns the reply.
+   /// Sends a command with a fresh nonce and returns the reply. Discord's own
+   /// libraries raise on an `ERROR` frame, so a refusal is an error here too.
    pub fn command(&mut self, cmd: &str, args: &Value) -> io::Result<Value> {
       static NONCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
       let nonce = NONCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -53,7 +73,17 @@ impl Client {
          Opcode::Frame,
          &serde_json::to_vec(&payload).map_err(invalid_data)?,
       )?;
-      self.recv_frame()
+      let reply = self.recv_frame()?;
+      if reply.get("evt").and_then(Value::as_str) == Some("ERROR") {
+         let data = reply
+            .get("data")
+            .map_or_else(|| "no error data".to_owned(), Value::to_string);
+         return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the host refused {cmd}: {data}"),
+         ));
+      }
+      Ok(reply)
    }
 
    pub fn ping(&mut self, payload: &[u8]) -> io::Result<Vec<u8>> {
@@ -73,7 +103,12 @@ impl Client {
    }
 
    pub fn recv(&mut self) -> io::Result<(Opcode, Vec<u8>)> {
-      match frame::read(&mut *self.stream) {
+      let timeout = self.timeout;
+      let frame = match timeout {
+         Some(timeout) => frame::read(&mut Bounded::new(&mut *self.stream, timeout)),
+         None => frame::read(&mut *self.stream),
+      };
+      match frame {
          Ok(Some(frame)) => Ok((frame.opcode, frame.payload)),
          Ok(None) => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,

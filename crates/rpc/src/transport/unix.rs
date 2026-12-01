@@ -7,6 +7,7 @@ use std::{
       Read,
       Write,
    },
+   mem::size_of,
    os::unix::{
       fs::{
          MetadataExt,
@@ -22,10 +23,18 @@ use std::{
       Path,
       PathBuf,
    },
-   time::Duration,
+   time::{
+      Duration,
+      Instant,
+   },
 };
 
 use super::ENDPOINTS;
+
+#[cfg(target_os = "macos")]
+const SOL_LOCAL: libc::c_int = 0;
+#[cfg(target_os = "macos")]
+const LOCAL_PEERPID: libc::c_int = 2;
 
 pub struct Listener {
    socket:   UnixListener,
@@ -52,10 +61,16 @@ impl Listener {
          for index in 0..ENDPOINTS {
             let path = dir.join(format!("discord-ipc-{index}"));
             // An occupied socket may still be live when its accept queue is
-            // full. Connection failures are not proof that it is stale.
-            // Skip it rather than blocking or unlinking another process's endpoint.
-            let bound = UnixListener::bind(&path);
-            match bound {
+            // full, so a failed connect is not proof that it is stale. Leave
+            // the name alone and try the next endpoint.
+            let Some(endpoint) = path.to_str().map(str::to_owned) else {
+               last = Some(io::Error::new(
+                  io::ErrorKind::InvalidInput,
+                  "a runtime directory that is not valid UTF-8",
+               ));
+               continue;
+            };
+            match UnixListener::bind(&path) {
                Ok(listener) => {
                   // Other local users must not drive this process's presence.
                   if let Err(err) = fs::set_permissions(&path, fs::Permissions::from_mode(0o600)) {
@@ -67,12 +82,15 @@ impl Listener {
                   let identity = identity(&path);
                   return Ok(Self {
                      socket:   listener,
-                     endpoint: path.to_string_lossy().into_owned(),
+                     endpoint,
                      path,
                      identity,
                   });
                }
-               // A running Discord client already owns this one.
+               // Something already owns this name: a live Discord client, or a
+               // socket a crash left behind. Nothing here can tell those apart
+               // without racing on the pathname, and a client that finds a
+               // refused endpoint moves to the next one, so the name stays.
                Err(err) => last = Some(err),
             }
          }
@@ -91,7 +109,19 @@ impl Listener {
 
    pub fn accept(&self) -> io::Result<Box<dyn super::Stream>> {
       let (stream, _) = self.socket.accept()?;
-      Ok(Box::new(Connection(stream)))
+      let connection = Connection(stream);
+      // The socket is chmodded after bind, so a permissive umask can leave a
+      // window where another user connects. Their credentials do not change
+      // after the fact, so refuse them here as well.
+      let (uid, _) = connection.peer()?;
+      // SAFETY: geteuid has no arguments and no failure mode.
+      if uid != unsafe { libc::geteuid() } {
+         return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "another local user connected",
+         ));
+      }
+      Ok(Box::new(connection))
    }
 }
 
@@ -151,13 +181,15 @@ impl Write for Connection {
 
 impl super::Stream for Connection {
    fn wait_readable(&mut self, timeout: Duration) -> io::Result<bool> {
-      let millis = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+      let deadline = Instant::now() + timeout;
       let mut descriptor = libc::pollfd {
          fd:      self.0.as_raw_fd(),
          events:  libc::POLLIN,
          revents: 0,
       };
       loop {
+         let remaining = deadline.saturating_duration_since(Instant::now());
+         let millis = i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX);
          // SAFETY: poll reads and writes the one initialized descriptor above.
          let ready = unsafe { libc::poll(&raw mut descriptor, 1, millis) };
          if ready < 0 {
@@ -170,11 +202,79 @@ impl super::Stream for Connection {
          return Ok(ready > 0);
       }
    }
+
+   #[cfg(any(target_os = "linux", target_os = "android"))]
+   fn peer(&self) -> io::Result<(u32, u32)> {
+      let mut credentials = libc::ucred {
+         pid: 0,
+         uid: 0,
+         gid: 0,
+      };
+      let mut len = libc::socklen_t::try_from(size_of::<libc::ucred>())
+         .unwrap_or(libc::socklen_t::MAX);
+      // SAFETY: the descriptor is live and `credentials` is sized by `len`.
+      let result = unsafe {
+         libc::getsockopt(
+            self.0.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut credentials).cast(),
+            &raw mut len,
+         )
+      };
+      if result != 0 {
+         return Err(io::Error::last_os_error());
+      }
+      Ok((
+         credentials.uid,
+         u32::try_from(credentials.pid).unwrap_or(0),
+      ))
+   }
+
+   #[cfg(target_os = "macos")]
+   fn peer(&self) -> io::Result<(u32, u32)> {
+      let mut uid: libc::uid_t = 0;
+      let mut gid: libc::gid_t = 0;
+      // SAFETY: both out pointers point at initialized integers.
+      if unsafe { libc::getpeereid(self.0.as_raw_fd(), &raw mut uid, &raw mut gid) } != 0 {
+         return Err(io::Error::last_os_error());
+      }
+      let mut pid: libc::pid_t = 0;
+      let mut len = libc::socklen_t::try_from(size_of::<libc::pid_t>())
+         .unwrap_or(libc::socklen_t::MAX);
+      // SAFETY: `pid` is a valid out slot of the size passed in `len`.
+      let result = unsafe {
+         libc::getsockopt(
+            self.0.as_raw_fd(),
+            SOL_LOCAL,
+            LOCAL_PEERPID,
+            (&raw mut pid).cast(),
+            &raw mut len,
+         )
+      };
+      if result != 0 {
+         return Err(io::Error::last_os_error());
+      }
+      Ok((uid, u32::try_from(pid).unwrap_or(0)))
+   }
+
+   #[cfg(not(any(
+      target_os = "linux",
+      target_os = "android",
+      target_os = "macos"
+   )))]
+   fn peer(&self) -> io::Result<(u32, u32)> {
+      Err(io::Error::new(
+         io::ErrorKind::Unsupported,
+         "peer credentials are not implemented on this platform",
+      ))
+   }
 }
 
 #[cfg(test)]
 mod tests {
    use std::{
+      ffi::OsString,
       fs,
       io::{
          Read,
@@ -183,6 +283,7 @@ mod tests {
       os::{
          fd::IntoRawFd as _,
          unix::{
+            ffi::OsStringExt as _,
             fs::PermissionsExt as _,
             net::UnixListener,
          },
@@ -242,6 +343,20 @@ mod tests {
 
       drop(listener);
       assert!(!dir.join("discord-ipc-0").exists(), "the socket stayed behind");
+   }
+
+   #[test]
+   fn a_directory_that_is_not_utf8_is_skipped() {
+      let dir = temp_dir("utf8");
+      let mut name = format!("phoenix-rpc-invalid-{}-", std::process::id()).into_bytes();
+      name.push(0xff);
+      let invalid = std::env::temp_dir().join(OsString::from_vec(name));
+      let _ = fs::remove_dir_all(&invalid);
+      fs::create_dir(&invalid).expect("create the invalid directory");
+      let listener =
+         Listener::bind_in(&[invalid.clone(), dir]).expect("bind the valid directory");
+      assert!(listener.endpoint().ends_with("discord-ipc-0"));
+      let _ = fs::remove_dir_all(&invalid);
    }
 
    #[test]
