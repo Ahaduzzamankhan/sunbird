@@ -24,6 +24,10 @@ pub mod dismiss_stack;
 #[cfg(desktop_locators)]
 pub mod fields;
 #[cfg(desktop_locators)]
+pub mod favorite_media;
+#[cfg(desktop_locators)]
+pub mod serde_layout;
+#[cfg(desktop_locators)]
 pub mod forward;
 #[cfg(desktop_locators)]
 pub mod gateway;
@@ -406,6 +410,7 @@ pub enum Family {
 pub mod mobile;
 
 const DESKTOP: &[Family] = &[Family::Desktop];
+const MOBILE: &[Family] = &[Family::Mobile];
 const ALL: &[Family] = &[Family::Desktop, Family::Mobile];
 
 /// A locator, the families it reads, and what it found as text.
@@ -586,6 +591,17 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| staff::staff(ix).map(|staff| staff.to_string()),
    },
    Locator {
+      name:     "viewer star",
+      families: MOBILE,
+      run:      |ix| {
+         if ix.isa != crate::index::Isa::Aarch64 {
+            return Ok("arm64 only".to_owned());
+         }
+         mobile::viewer_star(ix)
+            .map(|patches| patches.map(|patch| format!("{:#x}", patch.site)).join(", "))
+      },
+   },
+   Locator {
       name:     "emoji check",
       families: ALL,
       run:      |ix| {
@@ -754,6 +770,16 @@ pub const LOCATORS: &[Locator] = &[
             })?,
             hookable(ix, rows.push)?
          ))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "settings sidebar group",
+      families: DESKTOP,
+      run:      |ix| {
+         let section = settings::settings_section(ix)?;
+         let rows = settings::settings_sidebar_rows(ix, section.page_offset)?;
+         settings::settings_sidebar_group(ix, &rows).map(|group| format!("{group:x?}"))
       },
    },
    #[cfg(desktop_locators)]
@@ -956,6 +982,20 @@ pub const LOCATORS: &[Locator] = &[
             .map(|tally| hookable(ix, tally))
             .collect::<Found<Vec<String>>>()
             .map(|tallies| tallies.join(", "))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "favorite media",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = favorite_media::favorite_media(ix)?;
+         hookable(ix, found.build)?;
+         hookable(ix, found.video.render)?;
+         Ok(format!("{found:x?}"))
       },
    },
    #[cfg(desktop_locators)]
@@ -1830,6 +1870,38 @@ pub fn entry_moved(image: &Image<'_>, func: usize) -> Found<usize> {
    phoenix_hook::x86::displaced(image, func)
       .map(|displaced| displaced.iter().map(iced_x86::Instruction::len).sum())
       .map_err(|err| format!("{func:#x}: {err}"))
+}
+
+/// How many integer arguments `func` takes, from the highest incoming stack
+/// slot it reads.
+///
+/// `None` when it reads none and every argument it has fits in registers.
+/// Detours forward this many, as builds add arguments silently.
+#[must_use]
+pub fn stack_arity(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
+   const MOST: isize = 32;
+   let regs = (0..16).take_while(|&n| ix.isa.arg(n).is_some()).count();
+   // Win64 callers reserve 32 bytes of home space under the stack arguments.
+   let first: isize = match ix.isa {
+      #[cfg(desktop_locators)]
+      crate::index::Isa::X86_64 { win64: true } => 0x28,
+      #[cfg(desktop_locators)]
+      crate::index::Isa::X86_64 { win64: false } => 8,
+      crate::index::Isa::Aarch64 | crate::index::Isa::Thumb2 => 0,
+   };
+   let width = isize::try_from(ix.image.pointer_width).ok()?;
+   let mut highest = None::<isize>;
+   crate::index::flow::walk(ix.isa, &func.steps(), |_, step, vals| {
+      if let Op::Load { base, offset, .. } = step.op
+         && let crate::index::flow::Val::Stack(at) = vals[usize::from(base)]
+      {
+         let slot = at + offset - first;
+         if slot >= 0 && slot % width == 0 && slot < MOST * width {
+            highest = highest.max(Some(slot / width));
+         }
+      }
+   });
+   Some(regs + 1 + usize::try_from(highest?).ok()?)
 }
 
 /// Whether sunhook can hook `func`'s entry. On arm64 it jumps back from the

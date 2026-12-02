@@ -267,9 +267,10 @@ fn locate_set_global(ix: &Index<'_>, type_ids: &[usize]) -> Found<(usize, usize,
             matches!(
                step.op,
                Op::Imm { value: 3, .. }
+                  // Build 2383 stores the tag as a `u16`.
                   | Op::Store {
                      value: Value::Imm(3),
-                     size: 4,
+                     size: 2 | 4,
                      ..
                   }
             )
@@ -900,10 +901,11 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
    // `size_of::<Quad>()`.
    let ptr_disp = isize::try_from(quads + 8).map_err(|_| "quads offset overflows")?;
    let scene_arg = ix.isa.arg(1).ok_or("renderer draw has no scene argument")?;
-   let draw_steps = draw.steps();
-   if !reads_arg_field(ix.isa, &draw_steps, scene_arg, &[ptr_disp, ptr_disp + 8]) {
+   let reads = scene_reads(ix, &draw, scene_arg);
+   if !reads(&[ptr_disp, ptr_disp + 8]) {
       return Err(format!(
-         "renderer draw never reads the scene's quads at +{ptr_disp:#x}"
+         "renderer draw {:#x} never reads the scene's quads at +{ptr_disp:#x}",
+         draw.start
       ));
    }
    let mut candidates = draw.calls();
@@ -924,15 +926,33 @@ fn scene_draw_formatted(ix: &Index<'_>) -> Found<SceneDraw> {
    }
    verify_quad_layout(ix)?;
    let shadows = shadows.filter(|&at| {
-      isize::try_from(at + 8)
-         .is_ok_and(|ptr| reads_arg_field(ix.isa, &draw_steps, scene_arg, &[ptr, ptr + 8]))
-         && shadow_layout_confirmed(ix)
+      isize::try_from(at + 8).is_ok_and(|ptr| reads(&[ptr, ptr + 8])) && shadow_layout_confirmed(ix)
    });
    Ok(SceneDraw {
       draw: draw.start,
       quads,
       shadows,
    })
+}
+
+/// Whether `draw` or one of its direct callees reads `[scene + disp]` for one
+/// of the displacements: build 2383 hands the scene on to an upload callee,
+/// with `&Scene` in the same argument register.
+fn scene_reads(ix: &Index<'_>, draw: &Func<'_>, scene: Reg) -> impl Fn(&[isize]) -> bool {
+   let mut readers = vec![draw.steps()];
+   readers.extend(
+      draw
+         .calls()
+         .into_iter()
+         .filter_map(|callee| ix.func(callee).ok())
+         .map(|callee| callee.steps()),
+   );
+   let isa = ix.isa;
+   move |disps| {
+      readers
+         .iter()
+         .any(|steps| reads_arg_field(isa, steps, scene, disps))
+   }
 }
 
 /// Whether `steps` load `[arg + disp]` for one of `disps` through a register

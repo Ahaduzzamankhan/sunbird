@@ -355,7 +355,7 @@ pub fn dm_row(ix: &Index<'_>) -> Found<DmRow> {
       let at = code.steps.iter().position(|step| status.contains(&step.at));
       let (some, user) = at
          .and_then(|at| option_user(&code.steps, at, base))
-         .ok_or("DM recipient slots not decoded")?;
+         .ok_or_else(|| format!("DM recipient slots not decoded in {:#x}", row.start))?;
       (some, user, Recipient::Frame(frame))
    } else {
       let (some, user) = dm_props(isa, &code.steps).ok_or("DM recipient props not decoded")?;
@@ -389,27 +389,33 @@ fn is_child(ix: &Index<'_>, target: usize) -> bool {
 /// option from its props, `mov rax, [r]; mov [frame+some], rax; mov rax,
 /// [r+8]; mov [frame+user], rax`, and tests `cmp qword ptr [frame+some], 0`.
 fn option_user(steps: &[Step], anchor: usize, base: Reg) -> Option<(usize, usize)> {
+   // `(register, frame offset)`. The copies go through `rax` up to build 2383,
+   // which uses `rcx`.
    let frame_slot = |found: Option<(Reg, Reg, isize)>| {
       match found? {
-         (0, from, offset) if from == base => Some(offset),
+         (reg, from, offset) if from == base => Some((reg, offset)),
          _ => None,
       }
    };
-   let user = steps
+   let (_, user) = steps
       .get(anchor..)?
       .iter()
       .take(8)
       .find_map(|step| frame_slot(load(step)))?;
    let at = steps
       .iter()
-      .position(|step| frame_slot(store(step)) == Some(user))?;
+      .position(|step| frame_slot(store(step)).is_some_and(|(_, at)| at == user))?;
+   let (user_reg, _) = frame_slot(store(&steps[at]))?;
    let [load_some, store_some, load_user] = steps.get(at.checked_sub(3)?..at)? else {
       return None;
    };
-   let some = frame_slot(store(store_some))?;
-   let (Some((0, props, 0)), Some((0, from, 8))) = (load(load_some), load(load_user)) else {
+   let (some_reg, some) = frame_slot(store(store_some))?;
+   let (Some((tag, props, 0)), Some((id, from, 8))) = (load(load_some), load(load_user)) else {
       return None;
    };
+   if tag != some_reg || id != user_reg {
+      return None;
+   }
    let tested = steps.iter().any(|step| {
       step.op
          == Op::CmpMem {

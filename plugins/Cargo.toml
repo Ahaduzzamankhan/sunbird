@@ -9,6 +9,7 @@ members  = [
   "disable-call-idle",
   "example",
   "fakenitro",
+  "favorite-anything",
   "fix-embeds",
   "font-changer",
   "global-badges",

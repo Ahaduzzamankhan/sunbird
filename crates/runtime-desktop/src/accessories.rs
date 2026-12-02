@@ -55,6 +55,8 @@ const ROW_COLORS_MUTED_DELTA: usize = 0x34;
 type OptimisticDeleteFn =
    unsafe extern "C" fn(store: *mut c_void, args: *const *const u64, meta: *const c_void) -> u8;
 
+/// Six arguments up to build 2383, which adds a seventh. Passing it to older
+/// builds only hands them a stack slot they never read.
 type BuildMessageBodyFn = unsafe extern "C" fn(
    msg: *const c_void,
    config: *mut c_void,
@@ -62,6 +64,7 @@ type BuildMessageBodyFn = unsafe extern "C" fn(
    a3: u64,
    s0: u64,
    s1: u64,
+   s2: u64,
 ) -> *mut c_void;
 
 type RenderRowFn = unsafe extern "C" fn(
@@ -535,8 +538,8 @@ fn install_body_tint(
    }
 
    // SAFETY: runs from `prepare` before Discord threads execute;
-   // `build_body_detour` matches `build_message_body`'s verified 6-argument
-   // ABI.
+   // `build_body_detour` forwards all of `build_message_body`'s arguments
+   // (six, or seven from build 2383).
    let Some(orig) = (unsafe {
       crate::hook::<BuildMessageBodyFn>(
          image,
@@ -561,12 +564,13 @@ unsafe extern "C" fn build_body_detour(
    a3: u64,
    s0: u64,
    s1: u64,
+   s2: u64,
 ) -> *mut c_void {
    let Some(orig) = ORIG_BUILD_BODY.get().copied() else {
       return ptr::null_mut();
    };
    // SAFETY: these are the body builder's own arguments, forwarded verbatim.
-   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1)) }
+   unsafe { tinting_body(msg, config, || orig(msg, config, a2, a3, s0, s1, s2)) }
 }
 
 /// Runs `build` with the body text colors set to the tint of the message

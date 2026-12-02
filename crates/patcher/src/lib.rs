@@ -239,7 +239,7 @@ pub enum Bundled {
 }
 
 /// The [`PLUGIN_BUNDLE`] JSON for `plugins`.
-fn bundle(plugins: &BTreeMap<String, Bundled>) -> Result<Vec<u8>, Error> {
+pub(crate) fn bundle(plugins: &BTreeMap<String, Bundled>) -> Result<Vec<u8>, Error> {
    let entries = plugins
       .iter()
       .map(|(name, plugin)| {

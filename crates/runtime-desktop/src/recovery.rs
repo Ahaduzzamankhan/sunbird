@@ -14,6 +14,7 @@ use std::{
    },
    sync::{
       Mutex,
+      OnceLock,
       PoisonError,
       atomic::{
          AtomicBool,
@@ -355,6 +356,14 @@ pub fn install_loader(version: &str, update: &Update) -> Result<(), String> {
    swap(&dest, &bytes)?;
    std::fs::write(&stamp, format!("{version}\n"))
       .map_err(|err| format!("write {}: {err}", stamp.display()))
+}
+
+/// Whether the running loader is one a launcher installed, so an in-app
+/// update can replace it.
+pub fn installs_loader() -> bool {
+   static INSTALLS: OnceLock<bool> = OnceLock::new();
+
+   *INSTALLS.get_or_init(|| loaded_path().is_ok_and(|path| path.with_file_name(STAMP).is_file()))
 }
 
 #[cfg(windows)]

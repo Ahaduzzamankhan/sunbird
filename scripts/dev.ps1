@@ -4,7 +4,7 @@ Fast build, patch, install, hot-reload, and live debug CLI for Phoenix Unlock.
 
 .EXAMPLE
 .\scripts\dev.ps1                     # Fast dev-fast Rust build + patch + install + launch
-.\scripts\dev.ps1 -Release            # Release build + update web/plugins/libphoenix-arm64.so + install
+.\scripts\dev.ps1 -Release            # Release build + update web/plugins/libphoenix-android-arm64.so + install
 .\scripts\dev.ps1 -SkipBuild          # Bundle plugins + patch + install (no Rust compile)
 .\scripts\dev.ps1 -HotReload taptap   # Bundle & hot-reload one plugin over ADB (<0.5s)
 .\scripts\dev.ps1 -Logs               # Print live logs from 127.0.0.1:4242
@@ -272,8 +272,8 @@ try {
       if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       if ($Release) {
-         Copy-Item $soPath (Join-Path $RepoRoot "web\plugins\libphoenix-arm64.so") -Force
-         Write-Host "Updated web/plugins/libphoenix-arm64.so"
+         Copy-Item $soPath (Join-Path $RepoRoot "web\plugins\libphoenix-android-arm64.so") -Force
+         Write-Host "Updated web/plugins/libphoenix-android-arm64.so"
       }
    }
 
@@ -281,7 +281,7 @@ try {
    node web/tools/bundle-plugins.ts
    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-   $loader = if (Test-Path $soPath) { $soPath } else { Join-Path $RepoRoot "web\plugins\libphoenix-arm64.so" }
+   $loader = if (Test-Path $soPath) { $soPath } else { Join-Path $RepoRoot "web\plugins\libphoenix-android-arm64.so" }
    $plugins = (Get-Content (Join-Path $RepoRoot "web\plugins\index.json") -Raw | ConvertFrom-Json) |
       Where-Object { $_.name -ne "example" } |
       ForEach-Object { Resolve-Path (Join-Path $RepoRoot "web\plugins\$($_.name).*") | Where-Object { $_.Path -match '\.(js|wasm)$' } | ForEach-Object { "--plugin"; $_.Path } }

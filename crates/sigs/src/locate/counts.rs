@@ -43,7 +43,7 @@ pub fn pending_counts(ix: &Index<'_>) -> Found<PendingCounts> {
    let (_, _, requests_badge) = badge_call(ix, MESSAGE_REQUESTS_BADGE)?;
    let badges = if badge == requests_badge {
       vec![badge]
-   } else if same_shape(ix, badge, requests_badge) {
+   } else if same_shape(ix, badge, requests_badge) || same_arity(ix, badge, requests_badge) {
       vec![badge, requests_badge]
    } else {
       return Err(format!(
@@ -74,8 +74,32 @@ pub fn home_count(ix: &Index<'_>, friend_requests: usize) -> Found<usize> {
       .filter(|func| {
          func.start != friend_requests && !returns_badge(ix, func) && counts_incoming(func)
       })
+      // Build 2383 adds a memoized `(out, cell, &Store, _)` caller.
+      .filter(|func| !reads_third_arg(ix, func))
       .one("Home count")
       .map(|func| func.start)
+}
+
+/// Whether `func` reads its third argument register before writing it.
+fn reads_third_arg(ix: &Index<'_>, func: &Func<'_>) -> bool {
+   let Some(arg) = ix.isa.arg(2) else {
+      return false;
+   };
+   for step in func.steps() {
+      let reads = match step.op {
+         Op::Move { src, .. } => src == arg,
+         Op::Load { base, .. } | Op::Offset { base, .. } => base == arg,
+         Op::Store { value, base, .. } => base == arg || value == crate::index::Value::Reg(arg),
+         _ => false,
+      };
+      if reads {
+         return true;
+      }
+      if step.writes & 1 << arg != 0 || matches!(step.op, Op::Call(_)) {
+         return false;
+      }
+   }
+   false
 }
 
 /// `(state, count) f(&Store, _)`, a badge built from the same counts as
@@ -296,6 +320,18 @@ fn returns_badge(ix: &Index<'_>, func: &Func<'_>) -> bool {
 
 /// Whether `first` and `second` run the same instructions, whatever they
 /// branch to or call. Each copy of a generic calls its own copies of others.
+/// Whether two copies of the badge builder read the same stack arguments:
+/// build 2383 compiles one per id with different code.
+fn same_arity(ix: &Index<'_>, first: usize, second: usize) -> bool {
+   let arity = |func: usize| {
+      ix.func(func)
+         .ok()
+         .and_then(|func| crate::locate::stack_arity(ix, &func))
+   };
+   let first = arity(first);
+   first.is_some() && first == arity(second)
+}
+
 fn same_shape(ix: &Index<'_>, first: usize, second: usize) -> bool {
    let shape = |func: usize| {
       ix.func(func).map(|func| {

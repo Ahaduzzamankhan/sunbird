@@ -27,6 +27,7 @@ use std::{
 };
 
 use crate::{
+   ChoiceSpec,
    Notice,
    atomic_file,
    permissions::{
@@ -107,6 +108,45 @@ static FOUND: Mutex<Option<Update>> = Mutex::new(None);
 /// [`FOUND`] since a launcher refresh alone is no update to tell anyone about.
 static LAUNCHERS: Mutex<BTreeMap<String, u32>> = Mutex::new(BTreeMap::new());
 static PROGRESS: Mutex<Progress> = Mutex::new(Progress::Idle);
+
+/// How far a plugin update got.
+enum Outcome {
+   Installed,
+   /// The user kept the running copy over an update that adds these.
+   Declined(Vec<Permission>),
+}
+
+/// Asks whether `plugin`'s update may also reach what it `adds`, in the
+/// platform's in-app dialog, which leaves Discord usable while it waits. No
+/// way to ask, or no answer, keeps the running copy.
+fn allowed(plugin: &str, adds: &[Permission]) -> bool {
+   let Some(platform) = crate::platform() else {
+      return false;
+   };
+   let reach = adds
+      .iter()
+      .map(|permission| format!("{} ({})", permission.label(), permission.summary()))
+      .collect::<Vec<_>>()
+      .join(", ");
+   let message = format!(
+      "The update for {plugin} also asks for {reach}. Allow it only if you trust {plugin}, or it \
+       keeps running the copy you have."
+   );
+   let option = |label: &str, danger| {
+      ChoiceSpec {
+         label: label.to_owned(),
+         icon: None,
+         danger,
+      }
+   };
+   let picked = platform.choose(
+      Some(&format!("Allow {plugin}'s update?")),
+      Some(&message),
+      &[option("Allow and Update", true), option("Not Now", false)],
+   );
+   log::info!("{plugin}'s update asks for {adds:?}: {picked:?}");
+   matches!(picked, Ok(Some(0)))
+}
 
 /// What the one update slot is doing. Only a [`Slot`] leaves `Idle`.
 enum Progress {
@@ -465,6 +505,7 @@ pub fn apply() {
       }
       let mut updated_plugins = Vec::new();
       let mut failed = Vec::new();
+      let mut declined = Vec::new();
       if !update.plugins.is_empty() {
          slot.step(format!(
             "Updating {} plugin{}...",
@@ -472,11 +513,14 @@ pub fn apply() {
             if update.plugins.len() == 1 { "" } else { "s" }
          ));
          for name in &update.plugins {
-            match download(name, &update).and_then(|fetched| install_update(name, fetched)) {
-               Ok(()) => {
+            let installed = download(name, &update)
+               .and_then(|fetched| install_update(name, fetched, |adds| allowed(name, adds)));
+            match installed {
+               Ok(Outcome::Installed) => {
                   log::info!("ota updated plugin {name}");
                   updated_plugins.push(name.clone());
                },
+               Ok(Outcome::Declined(_)) => declined.push(name.clone()),
                Err(err) => {
                   log::error!("ota update {name} failed: {err}");
                   failed.push(format!("{name}: {err}"));
@@ -489,8 +533,13 @@ pub fn apply() {
       // A failed plugin used to go unreported whenever the loader update below
       // still had to run, since only `update.loader.is_none()` printed it.
       // The slot is released either way, and the failure keeps its line.
-      if failed.is_empty() {
+      if failed.is_empty() && declined.is_empty() {
          drop(slot);
+      } else if failed.is_empty() {
+         slot.finish(Some(format!(
+            "Kept the current {}, Update asks again",
+            declined.join(", ")
+         )));
       } else {
          let msg = format!("Plugin update failed: {}", failed.join("; "));
          log::error!("{msg}");
@@ -545,7 +594,8 @@ fn restore_permissions(update: &Update) -> Vec<String> {
             if !declares(&source) {
                return Ok(false);
             }
-            install_update(name, Fetched::Js(source)).map(|()| true)
+            install_update(name, Fetched::Js(source), |_| false)
+               .map(|outcome| matches!(outcome, Outcome::Installed))
          });
       match installed {
          Ok(true) => restored.push(name.clone()),
@@ -571,22 +621,32 @@ fn download(name: &str, update: &Update) -> Result<Fetched, String> {
    download_plugin(name, crc).map(Fetched::Js)
 }
 
-fn install_update(name: &str, fetched: Fetched) -> Result<(), String> {
+/// Installs `fetched` as plugin `name`, asking `allow` first when it reaches
+/// past what the user agreed to.
+fn install_update(
+   name: &str,
+   fetched: Fetched,
+   allow: impl FnOnce(&[Permission]) -> bool,
+) -> Result<Outcome, String> {
    if let Fetched::Js(source) = &fetched
       && let Some(min) = crate::Header::from(source.as_str()).min_sunbird
       && outdated(&min)
    {
       return Err(format!("needs Sunbird {min}, update Sunbird first"));
    }
-   vet(name, &fetched)?;
-   match fetched {
-      Fetched::Js(source) => crate::save_source(name, source).map_err(|err| err.to_string()),
-      Fetched::Wasm(bytes) => save_component(name, bytes),
+   let adds = vet(name, &fetched)?;
+   if !adds.is_empty() && !allow(&adds) {
+      return Ok(Outcome::Declined(adds));
    }
+   match fetched {
+      Fetched::Js(source) => crate::save_source(name, source).map_err(|err| err.to_string())?,
+      Fetched::Wasm(bytes) => save_component(name, bytes)?,
+   }
+   Ok(Outcome::Installed)
 }
 
-/// Refuses `fetched` as plugin `name` where it reaches past [`same_reach`].
-fn vet(name: &str, fetched: &Fetched) -> Result<(), String> {
+/// What `fetched` as plugin `name` adds past [`same_reach`].
+fn vet(name: &str, fetched: &Fetched) -> Result<Vec<Permission>, String> {
    let newer = match fetched {
       Fetched::Js(source) => {
          source
@@ -595,20 +655,20 @@ fn vet(name: &str, fetched: &Fetched) -> Result<(), String> {
       },
       Fetched::Wasm(bytes) => crate::component_reach(name, bytes).map_err(|err| err.to_string())?,
    };
-   same_reach(name, &newer)
+   Ok(same_reach(name, &newer))
 }
 
 fn save_component(name: &str, bytes: Vec<u8>) -> Result<(), String> {
    crate::save_wasm(name, bytes).map_err(|err| err.to_string())
 }
 
-/// Refuses an update that declares more than the running copy and the
-/// bundled one, since the user agreed only to what those reach. A running JS
-/// copy that declares nothing was installed before the `@permissions` line,
-/// so its update takes what it declares.
-fn same_reach(name: &str, newer: &Permissions) -> Result<(), String> {
+/// What an update declares past the running copy and the bundled one, since
+/// the user agreed only to what those reach. A running JS copy that declares
+/// nothing was installed before the `@permissions` line, so its update takes
+/// what it declares.
+fn same_reach(name: &str, newer: &Permissions) -> Vec<Permission> {
    let Some(current) = crate::reach(name) else {
-      return Ok(());
+      return Vec::new();
    };
    let parse = |copy: &str| {
       copy
@@ -616,24 +676,14 @@ fn same_reach(name: &str, newer: &Permissions) -> Result<(), String> {
          .unwrap_or_else(|_| Permissions::Declared(BTreeSet::new()))
    };
    if current.declared().is_empty() && !crate::runs_wasm(name) {
-      return Ok(());
+      return Vec::new();
    }
    let mut added = current.widened(newer);
    if let Some(bundled) = crate::bundled_source(name) {
       let past_bundled = parse(&bundled).widened(newer);
       added.retain(|permission| past_bundled.contains(permission));
    }
-   if added.is_empty() {
-      return Ok(());
-   }
-   Err(format!(
-      "the update asks for {}, remove it and install it again from the plugin list to allow that",
-      added
-         .iter()
-         .map(Permission::to_string)
-         .collect::<Vec<_>>()
-         .join(" ")
-   ))
+   added
 }
 
 /// Verifies a downloaded loader binary against its exact embedded version
@@ -714,15 +764,21 @@ pub fn stage_plugins(version: &str, update: &Update) -> Vec<String> {
    let mut failed = Vec::new();
    for name in &update.plugins {
       let staged = download(name, update).and_then(|fetched| {
-         vet(name, &fetched)?;
+         // The user is asked about it at the next Update this loader runs.
+         let adds = vet(name, &fetched)?;
+         if !adds.is_empty() {
+            return Ok(Outcome::Declined(adds));
+         }
          let (file, bytes) = match &fetched {
             Fetched::Js(source) => (format!("{name}.js"), source.as_bytes()),
             Fetched::Wasm(bytes) => (format!("{name}.wasm"), bytes.as_slice()),
          };
-         atomic_file::replace(&dir.join(file), bytes).map_err(|err| err.to_string())
+         atomic_file::replace(&dir.join(file), bytes).map_err(|err| err.to_string())?;
+         Ok(Outcome::Installed)
       });
       match staged {
-         Ok(()) => log::info!("staged plugin {name} for {version}"),
+         Ok(Outcome::Installed) => log::info!("staged plugin {name} for {version}"),
+         Ok(Outcome::Declined(adds)) => log::info!("not staging {name}, it asks for {adds:?}"),
          Err(err) => {
             log::error!("staging {name} failed: {err}");
             failed.push(format!("{name}: {err}"));

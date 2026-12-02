@@ -167,8 +167,12 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
 fi
 unset SUNBIRD_SELF_UPDATED
 if [ -n "\$version" ] && [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; then
+   # A captive portal's page would otherwise replace the loader, and ld.so
+   # skips a preload it can't map, starting Discord without Sunbird.
+   want=\$(printf '%s\\n' "\$manifest" | sed -n "s/.*\"\$loader\": *\([0-9]*\).*/\1/p")
    tmp=\$(mktemp "\$home/libphoenix.so.XXXXXX")
-   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/\$loader"; then
+   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/\$loader" &&
+      [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
       mv "\$tmp" "\$home/libphoenix.so"
       echo "\$version" >"\$home/version"
    else
@@ -202,8 +206,14 @@ if [ -n "\$pids" ] && [ -z "\$sunbird" ]; then
       sleep 0.5
    done
 fi
-[ -f "\$home/libphoenix.so" ] &&
-   export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
+# Without the loader Discord would only show its access gate.
+if [ ! -f "\$home/libphoenix.so" ]; then
+   msg="Sunbird hasn't been downloaded yet. Check your connection and open Sunbird again."
+   command -v notify-send >/dev/null 2>&1 && notify-send -a Sunbird Sunbird "\$msg"
+   echo "\$msg" >&2
+   exit 1
+fi
+export LD_PRELOAD="\$home/libphoenix.so\${LD_PRELOAD:+:\$LD_PRELOAD}"
 EOF
 if [ -n "$runner" ]; then
    echo "exec $(q "$runner") \"\$discord\" \"\$@\"" >>"$home/sunbird.new"

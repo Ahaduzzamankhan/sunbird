@@ -35,6 +35,9 @@ pub trait DesktopOs {
 
    /// Whether the primary mouse button is down right now, where the OS says.
    fn primary_held() -> Option<bool>;
+
+   /// Called on the UI thread before a double click reaches plugins.
+   fn tap_modifiers() -> phoenix_runtime::TapModifiers;
 }
 
 #[cfg(target_os = "linux")] pub use linux::Linux as Os;
@@ -90,12 +93,19 @@ mod windows {
    #[link(name = "user32")]
    unsafe extern "system" {
       fn GetAsyncKeyState(key: i32) -> i16;
+      fn GetKeyState(key: i32) -> i16;
       fn GetSystemMetrics(index: i32) -> i32;
    }
 
    pub struct Windows;
 
    impl DesktopOs for Windows {
+      fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+         // SAFETY: valid virtual keys, queried on the thread processing the click.
+         let (ctrl, shift) = unsafe { (GetKeyState(0x11) < 0, GetKeyState(0x10) < 0) };
+         phoenix_runtime::TapModifiers { ctrl, shift }
+      }
+
       fn install(_image: &Image<'static>, _ix: &crate::located::LazyIndex<'_>) {}
 
       fn force_redraw(validation_offset: usize) {
@@ -614,6 +624,10 @@ mod linux {
    pub struct Linux;
 
    impl DesktopOs for Linux {
+      fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+         crate::shortcuts::linux::tap_modifiers()
+      }
+
       fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          skip_va_scaler(image, ix);
          allow_avdec_h264(image, ix);
@@ -714,7 +728,22 @@ mod macos {
 
    pub struct Macos;
 
+   #[link(name = "CoreGraphics", kind = "framework")]
+   unsafe extern "C" {
+      fn CGEventSourceFlagsState(state: i32) -> u64;
+   }
+
    impl DesktopOs for Macos {
+      fn tap_modifiers() -> phoenix_runtime::TapModifiers {
+         // SAFETY: 1 is kCGEventSourceStateCombinedSessionState, with no pointer arguments.
+         let flags = unsafe { CGEventSourceFlagsState(1) };
+         phoenix_runtime::TapModifiers {
+            // Control-click opens the native context menu on macOS.
+            ctrl:  flags & (1 << 20) != 0,
+            shift: flags & (1 << 17) != 0,
+         }
+      }
+
       /// Points Discord's relaunch after an update at the launcher in
       /// `$SUNBIRD`, set by the copy's Info.plist, since the updated bundle is
       /// signed by Discord again and ignores the loader.

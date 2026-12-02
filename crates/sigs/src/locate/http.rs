@@ -669,7 +669,12 @@ fn response_layout(ix: &Index<'_>, steps: Vec<Step>) -> Found<ResponseLayout> {
       [status] if body && size <= STREAMED_RESULT_SIZE && status.is_multiple_of(2) => {
          Ok(ResponseLayout::Streamed { status })
       },
-      _ => Err(format!("poll writes {size:#x} bytes of its result")),
+      _ => {
+         Err(format!(
+            "poll writes {size:#x} bytes of its result (stream body {body}, statuses \
+             {statuses:#x?})"
+         ))
+      },
    }
 }
 
@@ -682,9 +687,11 @@ fn stream_vtable(image: &Image<'_>, vtable: usize) -> bool {
    else {
       return false;
    };
-   image.is_function(drop_fn)
+   // `size_hint` and `drop` can be leaf functions, which Win64's unwind
+   // table leaves out (build 2383's `size_hint` stores and returns).
+   image.is_code(drop_fn)
       && image.is_function(poll_next)
-      && image.is_function(size_hint)
+      && image.is_code(size_hint)
       && (1..=0x1000).contains(&size)
       && align.is_power_of_two()
       && align <= 64

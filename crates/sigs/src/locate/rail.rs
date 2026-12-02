@@ -59,7 +59,12 @@ pub struct List {
 pub fn item(ix: &Index<'_>) -> Found<usize> {
    let home = loader(ix, HOME)?;
    let folder = loader(ix, FOLDER)?;
-   if home != folder {
+   // Build 2383 draws folders in a callee of the entry's own.
+   let outlined = || {
+      ix.func(folder)
+         .is_ok_and(|folder| folder.callers().iter().all(|caller| caller.start == home))
+   };
+   if home != folder && !outlined() {
       return Err(format!(
          "Home is drawn by {home:#x} and folders by {folder:#x}"
       ));

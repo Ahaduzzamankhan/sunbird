@@ -1,14 +1,20 @@
 //! Locators for the Android and iOS hosts, one Rust tree.
 
+use phoenix_hook::arm64::Insn;
+
 use crate::{
    Found,
    index::{
       Func,
       Index,
+      Isa,
+      Native,
       Op,
+      Reg,
       Step,
       flow,
    },
+   locate::CodePatch,
    one,
 };
 
@@ -116,4 +122,171 @@ fn writes_discriminant(ix: &Index<'_>, func: &Func<'_>) -> bool {
       }
    });
    writes
+}
+
+const NOP: u32 = 0xD503_201F;
+
+/// The media viewer's gate on its favorite star.
+///
+/// The viewer builds the star's `FavoriteGif` from the open media's URL,
+/// source and size for an animated image or a GIF video (kind 2), and skips
+/// still images and plain videos (kind 1), which carry the same fields:
+///
+/// ```text
+/// ldrb wK, [sp, #kind]; cbz wK, image
+/// cmp wK, #1; b.eq none; b star            ; video
+/// image: ldrb wA, [sp, #kind - 8]; cmp wA, #1; b.ne none   ; animated?
+/// star: ... "viewer-favorite" ... cmp wK, #2; cset wV, eq  ; video flag
+/// ```
+///
+/// Patching both skips to `nop` and the flag to `kind >= 1` gives still
+/// images and plain videos the star, plain videos saved as videos.
+pub fn viewer_star(ix: &Index<'_>) -> Found<[CodePatch; 4]> {
+   if ix.isa != Isa::Aarch64 {
+      return Err("the viewer star patches are arm64 code".to_owned());
+   }
+   let viewer = ix.literal(b"viewer-favorite").one("media viewer star")?;
+   let steps = viewer.steps();
+   let star = steps
+      .iter()
+      .find_map(|s| {
+         match s.op {
+            Op::Addr { target, .. } if ix.image.read(target, 15) == Some(b"viewer-favorite") => {
+               Some(s.at)
+            },
+            _ => None,
+         }
+      })
+      .ok_or("media viewer star is not an address load")?;
+   let (kind, merge, video, still) = star_gate(&steps, ix.isa.sp(), star)?;
+   let merge = steps.iter().position(|s| s.at == merge).unwrap_or_default();
+   let (cmp, cset) = video_flag(ix, &steps[merge..], kind)?;
+   let word = |at: usize| {
+      ix.image
+         .read_u32(at)
+         .ok_or_else(|| format!("{at:#x} is unmapped"))
+   };
+   // `subs wzr, wK, #imm`: imm12 sits at bits 10..22.
+   let cmp_one = (word(cmp)? & !(0xFFF << 10)) | (1 << 10);
+   // `cset wV, eq` is `csinc wV, wzr, wzr, ne`; `hs` inverts to `lo` (3).
+   let cset_hs = (word(cset)? & !(0xF << 12)) | (3 << 12);
+   // The flag first, so a video never reaches the star before it is one.
+   Ok([
+      CodePatch::at(ix, cmp, &cmp_one.to_le_bytes())?,
+      CodePatch::at(ix, cset, &cset_hs.to_le_bytes())?,
+      CodePatch::at(ix, video, &NOP.to_le_bytes())?,
+      CodePatch::at(ix, still, &NOP.to_le_bytes())?,
+   ])
+}
+
+/// The kind test of [`viewer_star`]'s gate around the star load at `star`, as
+/// `(kind register, merge, video skip, still skip)`.
+fn star_gate(steps: &[Step], sp: Reg, star: usize) -> Found<(Reg, usize, usize, usize)> {
+   let index_of = |at: usize| steps.iter().position(|s| s.at == at);
+   let mut gates = steps.windows(2).enumerate().filter_map(|(at, pair)| {
+      let Op::Load {
+         reg: kind,
+         base,
+         offset,
+         size: 1,
+      } = pair[0].op
+      else {
+         return None;
+      };
+      let Native::Arm64(Insn::Cbz {
+         rt,
+         nonzero: false,
+         target: image,
+      }) = pair[1].native
+      else {
+         return None;
+      };
+      if base != sp || rt != kind {
+         return None;
+      }
+      // The video arm: `cmp wK, #1; b.eq none; b star`.
+      let rest = steps.get(at + 2..at + 6)?;
+      let cmp = rest.iter().position(|s| {
+         s.op
+            == (Op::Cmp {
+               reg:   kind,
+               value: 1,
+            })
+      })?;
+      let (video, Op::Jump(merge)) = (rest.get(cmp + 1)?, rest.get(cmp + 2)?.op) else {
+         return None;
+      };
+      let Native::Arm64(Insn::BCond {
+         cond: 0,
+         target: none,
+      }) = video.native
+      else {
+         return None;
+      };
+      // The image arm tests the animated byte just below the kind.
+      let image = index_of(image)?;
+      let Op::Load {
+         reg: animated,
+         base,
+         offset: below,
+         size: 1,
+      } = steps[image].op
+      else {
+         return None;
+      };
+      let still = steps[image..].iter().take(10).find(
+         |s| matches!(s.native, Native::Arm64(Insn::BCond { cond: 1, target }) if target == none),
+      )?;
+      let tests = steps[image..index_of(still.at)?].iter().any(|s| {
+         s.op
+            == (Op::Cmp {
+               reg:   animated,
+               value: 1,
+            })
+      });
+      (base == sp
+         && below + 8 == offset
+         && tests
+         && index_of(merge)? == index_of(still.at)? + 1
+         && (merge..none).contains(&star))
+      .then_some((kind, merge, video.at, still.at))
+   });
+   match (gates.next(), gates.next()) {
+      (Some(gate), None) => Ok(gate),
+      (None, _) => Err("no media viewer star gate".to_owned()),
+      _ => Err("several media viewer star gates".to_owned()),
+   }
+}
+
+/// `cmp wK, #2; ...; cset wV, eq` with no other flag reader before the next
+/// call, as `(cmp, cset)`.
+fn video_flag(ix: &Index<'_>, steps: &[Step], kind: u8) -> Found<(usize, usize)> {
+   let cset_eq = |s: &Step| {
+      ix.image
+         .read_u32(s.at)
+         .is_some_and(|w| w & !0x1F == 0x1A9F_17E0)
+   };
+   let mut found = steps.iter().enumerate().filter_map(|(at, s)| {
+      if s.op
+         != (Op::Cmp {
+            reg:   kind,
+            value: 2,
+         })
+      {
+         return None;
+      }
+      let cset = steps.get(at + 1..at + 4)?.iter().position(cset_eq)? + at + 1;
+      let call = steps[cset..]
+         .iter()
+         .position(|s| matches!(s.op, Op::Call(_)))?
+         + cset;
+      let reads_flags = steps[at + 1..call]
+         .iter()
+         .any(|s| matches!(s.op, Op::Branch(_)) || (s.at != steps[cset].at && cset_eq(s)));
+      (!reads_flags).then_some((s.at, steps[cset].at))
+   });
+   match (found.next(), found.next()) {
+      (Some(one), None) => Ok(one),
+      _ => Err("media viewer video flag is not one `cmp #2; cset eq`".to_owned()),
+   }
 }

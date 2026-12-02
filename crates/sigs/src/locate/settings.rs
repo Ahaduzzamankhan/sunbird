@@ -13,6 +13,11 @@ use crate::{
       Op,
       Reg,
       Step,
+      Value,
+      flow::{
+         self,
+         Val,
+      },
    },
    one,
 };
@@ -189,7 +194,14 @@ pub fn settings_section(ix: &Index<'_>) -> Found<Section> {
       .find_map(|step| {
          match step.op {
             Op::Move { dst, src } if copies.contains(&src) => copies.push(dst),
+            // Build 2383 compares the byte in place.
             Op::Load {
+               base,
+               offset,
+               size: 1,
+               ..
+            }
+            | Op::CmpMem {
                base,
                offset,
                size: 1,
@@ -238,6 +250,99 @@ pub struct SidebarRows {
    pub click_offset:  usize,
    /// Mana's gear icon, Sunbird's.
    pub gear:          u16,
+}
+
+/// Native category constructor, Experience descriptor, and separator tag.
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SidebarGroup {
+   pub heading:   usize,
+   pub after:     usize,
+   pub kind:      usize,
+   pub separator: u32,
+   pub icons:     [u16; 4],
+}
+
+pub fn settings_sidebar_group(ix: &Index<'_>, rows: &SidebarRows) -> Found<SidebarGroup> {
+   let sidebar = ix.func(rows.sidebar)?;
+   let steps = sidebar.steps();
+   let (at, last, _) = category_descriptor(&steps, ix, b"USER_SETTINGS_UTILITY_SECTION")?;
+   let (_, first, _) = category_descriptor(&steps, ix, b"USER_SETTINGS_USER_SECTION")?;
+   if last.checked_sub(first).is_none_or(|span| span > 4096) {
+      return Err("sidebar category table bounds not found".into());
+   }
+   let (after, kind) = (first..last).step_by(8).find_map(|addr| {
+      category_kind(ix, addr, b"USER_SETTINGS_EXPERIENCE_SECTION").map(|kind| (addr, kind))
+   }).ok_or("sidebar Experience category not found")?;
+   let heading = steps[at + 1..]
+      .iter()
+      .take(8)
+      .find_map(|step| {
+         match step.op {
+            Op::Call(target) => sidebar.through_outlined(target),
+            _ => None,
+         }
+      })
+      .ok_or("sidebar category constructor not found")?;
+
+   let entry_arg = ix.isa.arg(1).ok_or("sidebar push has no entry argument")?;
+   let mut stores = HashMap::new();
+   let mut separator = None;
+   flow::walk(ix.isa, &steps[..at], |_, step, regs| {
+      match step.op {
+         Op::Store {
+            value,
+            base,
+            offset,
+            size: 4,
+         } => {
+            if let Val::Stack(base) = regs[usize::from(base)] {
+               let value = match value {
+                  Value::Imm(value) => Some(value),
+                  Value::Reg(reg) => {
+                     match regs[usize::from(reg)] {
+                        Val::Imm(value) => Some(value),
+                        _ => None,
+                     }
+                  },
+               };
+               stores.insert(base + offset, value);
+            }
+         },
+         Op::Call(target) if sidebar.through_outlined(target) == Some(rows.push) => {
+            separator = match regs[usize::from(entry_arg)] {
+               Val::Stack(slot) => stores.get(&slot).copied().flatten(),
+               _ => None,
+            };
+         },
+         _ => {},
+      }
+   });
+   let separator = separator
+      .filter(|value| *value < 32)
+      .and_then(|value| u32::try_from(value).ok())
+      .ok_or("sidebar category separator not found")?;
+   Ok(SidebarGroup {
+      heading,
+      after,
+      kind,
+      separator,
+      icons: ["Settings", "PuzzlePiece", "Globe", "Download"]
+         .map(|name| mana_icon(ix, name).unwrap_or(rows.gear)),
+   })
+}
+
+fn category_descriptor(steps: &[Step], ix: &Index<'_>, key: &[u8]) -> Found<(usize, usize, usize)> {
+   steps.iter().enumerate().find_map(|(at, step)| {
+      let Op::Addr { target, .. } = step.op else { return None };
+      category_kind(ix, target, key).map(|kind| (at, target, kind))
+   }).ok_or_else(|| format!("sidebar category {} not found", String::from_utf8_lossy(key)))
+}
+
+fn category_kind(ix: &Index<'_>, addr: usize, key: &[u8]) -> Option<usize> {
+   let kind = ix.image.read_usize(addr)?;
+   let text = ix.image.read_usize(addr + 8)?;
+   let len = ix.image.read_usize(addr + 16)?;
+   (kind <= 1 && len == key.len() && ix.image.read(text, len) == Some(key)).then_some(kind)
 }
 
 #[expect(

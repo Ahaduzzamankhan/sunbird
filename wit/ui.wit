@@ -211,6 +211,9 @@ interface ui {
    add-shortcut: func(tag: u32, shortcut: shortcut) -> result<mounted, ui-error>;
    /// Asks `ui-handler.double-tapped` on each double tap on a message (double click on Desktop).
    add-double-tap: func(tag: u32) -> result<mounted, ui-error>;
+   enum tap-modifier { ctrl, shift }
+   /// Requires this key on desktop (Ctrl means Command on macOS). Touch gestures ignore it.
+   add-double-tap-with-modifier: func(tag: u32, modifier: option<tap-modifier>) -> result<mounted, ui-error>;
    toast: func(text: string);
    /// A banner inside Discord naming the plugin, or a system notification where Discord shows
    /// none. It closes after a few seconds unless `sticky`.

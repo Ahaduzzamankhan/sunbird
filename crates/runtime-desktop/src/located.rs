@@ -64,6 +64,10 @@ use phoenix_sigs::{
          self,
          DismissStack,
       },
+      favorite_media::{
+         self,
+         FavoriteMedia,
+      },
       fields::{
          self,
          TextFields,
@@ -270,6 +274,10 @@ pub static AVATAR_VIEWER: Locator<AvatarViewer> =
    Locator::new("media_viewer::avatar_viewer", |ix| {
       media_viewer::avatar_viewer(ix)
    });
+pub static FAVORITE_MEDIA: Locator<FavoriteMedia> =
+   Locator::new("favorite_media::favorite_media", |ix| {
+      favorite_media::favorite_media(ix)
+   });
 pub static PENDING_COUNTS: Locator<PendingCounts> =
    Locator::new("counts::pending_counts", |ix| counts::pending_counts(ix));
 pub static SELECTABLE: Locator<Selectable> =
@@ -317,6 +325,7 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &PANE_COMMANDS,
       &SCENE_DRAW,
       &AVATAR_VIEWER,
+      &FAVORITE_MEDIA,
       &PENDING_COUNTS,
       &SELECTABLE,
       &RAIL_ITEM,

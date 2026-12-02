@@ -79,6 +79,7 @@ pub enum Tweak {
    KeepDmCalls,
    NoAfkMove,
    SaveAvatars,
+   FavoriteMedia,
    CollapseChannels,
    StayAfterForward,
    NoHaptics,
@@ -104,6 +105,7 @@ impl FromStr for Tweak {
          "keep-dm-calls" => Self::KeepDmCalls,
          "no-afk-move" => Self::NoAfkMove,
          "save-avatars" => Self::SaveAvatars,
+         "favorite-media" => Self::FavoriteMedia,
          "collapse-channels" => Self::CollapseChannels,
          "stay-after-forward" => Self::StayAfterForward,
          "no-haptics" => Self::NoHaptics,
@@ -393,6 +395,13 @@ pub enum Picker {
 pub enum Gesture {
    Reply,
    Edit,
+}
+
+/// Keyboard state captured before dispatching a desktop double click.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TapModifiers {
+   pub ctrl:  bool,
+   pub shift: bool,
 }
 
 /// What a phone draws in place of gg sans.

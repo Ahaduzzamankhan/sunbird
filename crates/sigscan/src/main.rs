@@ -293,6 +293,7 @@ fn check(
                   .response
                   .clone()
                   .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
+                  .map_err(|err| format!("{} {err}", at(http.poll_fn)))
             }),
          );
          report(
@@ -363,17 +364,18 @@ fn check(
                .map(|l| format!("{:x?}", l.style))
                .map_err(|_| "needs the layouts".to_owned()),
          );
-         if abi == x86::Abi::Win64 {
-            report(
-               "hover style",
-               gpui.as_ref()
-                  .ok()
-                  .zip(layouts.as_ref().ok())
-                  .ok_or_else(|| "needs the GPUI builders and layouts".to_owned())
-                  .and_then(|(gpui, layout)| locate::gpui::hover_style(ix, gpui, layout))
-                  .map(|hover| format!("slot +{:#x}, initializer {}", hover.slot, at(hover.default))),
-            );
-         }
+         report(
+            "hover style",
+            gpui.as_ref()
+               .ok()
+               .zip(layouts.as_ref().ok())
+               .ok_or_else(|| "needs the GPUI builders and layouts".to_owned())
+               .and_then(|(gpui, layout)| locate::gpui::hover_style(ix, gpui, layout))
+               .map(|hover| {
+                  let init = hover.default.map_or_else(|| "inlined".to_owned(), at);
+                  format!("slot +{:#x}, initializer {init}", hover.slot)
+               }),
+         );
          report(
             "img builders",
             layouts
@@ -475,6 +477,7 @@ fn check(
                   .response
                   .clone()
                   .map(|layout| format!("{} {layout:x?}", at(http.poll_fn)))
+                  .map_err(|err| format!("{} {err}", at(http.poll_fn)))
             }),
          );
          report(

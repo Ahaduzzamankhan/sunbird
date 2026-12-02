@@ -68,6 +68,7 @@ use phoenix_sigs::{
       modal::{
          Dismiss,
          ModalLayout,
+         OVERLAY_ARGS as OVERLAY_ARG_RANGE,
       },
       scale_fade::ScaleFadeLayout,
       settings,
@@ -404,6 +405,7 @@ enum ActiveModal {
 /// dialog draws as the page it is.
 enum Snapshot {
    Page(PageModalSpec),
+   Choice(PageModalSpec),
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
 }
@@ -433,13 +435,27 @@ struct RawVecAny {
    len: usize,
 }
 
+/// `Workspace::render_overlays(sret, .., window, cx)`, which builds have given
+/// five and nine arguments. The detour takes and forwards as many as
+/// [`OVERLAY_ARG_RANGE`] allows; a function never reads the extra ones.
 type OverlayRenderFn = unsafe extern "C" fn(
    sret: *mut RawVecAny,
-   workspace: *mut c_void,
-   arg3: *mut c_void,
-   window: *mut c_void,
-   cx: *mut c_void,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+   a8: usize,
+   a9: usize,
+   a10: usize,
+   a11: usize,
 ) -> *mut RawVecAny;
+
+/// How many arguments the hooked overlay render takes, the window and its
+/// context last.
+static OVERLAY_ARGS: AtomicUsize = AtomicUsize::new(5);
 
 type VecPushAnyFn = unsafe extern "C" fn(*mut RawVecAny, *mut RawAnyElement);
 
@@ -807,9 +823,8 @@ impl ModalState {
 
 fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
    match modal {
-      ActiveModal::Page { spec, .. } | ActiveModal::Choice { spec, .. } => {
-         Snapshot::Page(spec.clone())
-      },
+      ActiveModal::Page { spec, .. } => Snapshot::Page(spec.clone()),
+      ActiveModal::Choice { spec, .. } => Snapshot::Choice(spec.clone()),
       ActiveModal::CodeEditor(ed) => {
          Snapshot::CodeEditor(CodeEditorModal {
             plugin:       ed.plugin.clone(),
@@ -2169,10 +2184,17 @@ pub fn install(image: &Image<'static>, ix: &LazyIndex<'_>) {
       },
    }
 
+   let args = found.overlay_args.max(*OVERLAY_ARG_RANGE.start());
+   // arm64's return slot thunks carry seven arguments after the slot.
+   if !crate::X86_CODE && args > 8 {
+      log::warn!("desktop modal: Workspace::render_overlays takes {args} arguments, skipping");
+      return;
+   }
+   OVERLAY_ARGS.store(args, Ordering::Release);
    // SAFETY: runs from `prepare` before Discord threads execute;
-   // `overlay_render_detour` matches `Workspace::render_overlays`'s 5-arg sret
-   // ABI returning `Vec<AnyElement>` (via `sret_callee`/`sret_caller` on
-   // arm64).
+   // `overlay_render_detour` forwards every argument of
+   // `Workspace::render_overlays`'s sret ABI returning `Vec<AnyElement>` (via
+   // `sret_callee`/`sret_caller` on arm64).
    let Some(orig) = (unsafe {
       crate::hook_sret::<OverlayRenderFn>(
          image,
@@ -2529,14 +2551,25 @@ fn read_url_field(app: *mut c_void) -> Option<String> {
 
 unsafe extern "C" fn overlay_render_detour(
    sret: *mut RawVecAny,
-   workspace: *mut c_void,
-   arg3: *mut c_void,
-   window: *mut c_void,
-   cx: *mut c_void,
+   a1: usize,
+   a2: usize,
+   a3: usize,
+   a4: usize,
+   a5: usize,
+   a6: usize,
+   a7: usize,
+   a8: usize,
+   a9: usize,
+   a10: usize,
+   a11: usize,
 ) -> *mut RawVecAny {
    let Some(orig) = ORIG_OVERLAY_RENDER.get().copied() else {
       return sret;
    };
+   let all = [sret as usize, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11];
+   let args = OVERLAY_ARGS.load(Ordering::Acquire);
+   let window = ptr::with_exposed_provenance_mut::<c_void>(all[args - 2]);
+   let cx = ptr::with_exposed_provenance_mut::<c_void>(all[args - 1]);
    if !cx.is_null() {
       // SAFETY: `[cx]` is `*mut gpui::App` inside `Context<Workspace>`.
       let app = unsafe { *(cx.cast::<*mut c_void>()) };
@@ -2544,7 +2577,7 @@ unsafe extern "C" fn overlay_render_detour(
       unsafe { crate::mana_theme::flush_pending(app) };
    }
    // SAFETY: always render Discord's own overlay stack first.
-   let out = unsafe { orig(sret, workspace, arg3, window, cx) };
+   let out = unsafe { orig(sret, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11) };
    WINDOW_SEEN.store(true, Ordering::Release);
    push_modal(sret, window, cx);
    // Banners go here even while Settings is open and draws its own copy over
@@ -2719,7 +2752,7 @@ fn div_with_id(msym: &ModalSymbols, mut div: RawDiv, id: &str) -> RawDiv {
 }
 
 /// Assigns a stable GPUI element ID so it can keep interaction state across frames.
-#[cfg(windows)]
+#[cfg(x86_desktop)]
 pub fn set_div_id(div: &mut RawDiv, id: &str) -> bool {
    let Some(symbols) = MODAL_SYM.get() else {
       return false;
@@ -3664,6 +3697,48 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
             footer.push(close_btn);
          }
          (spec.title, None, 3, body, footer)
+      },
+      Snapshot::Choice(spec) => {
+         // A dialog's options are its footer buttons, the first one rightmost
+         // like Discord's own confirms. A picker keeps its list in the body.
+         // Either closes from the header's X.
+         let dialog = spec
+            .sections
+            .iter()
+            .any(|section| matches!(section, ModalSection::Text { .. }));
+         let mut sections = Vec::with_capacity(spec.sections.len());
+         let mut footer = Vec::new();
+         for section in spec.sections {
+            match section {
+               ModalSection::Buttons { buttons, .. } if dialog => {
+                  for (index, button) in buttons.into_iter().enumerate().rev() {
+                     let variant = if button.danger {
+                        BtnVariant::Critical
+                     } else if index == 0 {
+                        BtnVariant::Primary
+                     } else {
+                        BtnVariant::Secondary
+                     };
+                     if let Some(btn) = make_modal_button(
+                        &format!("sunbird-choice-{index}"),
+                        &button.label,
+                        variant,
+                        BtnSize::Medium,
+                        ModalAction::PageButton(button.on_press),
+                     ) {
+                        footer.push(btn);
+                     }
+                  }
+               },
+               other => sections.push(other),
+            }
+         }
+         let spec = PageModalSpec {
+            title: spec.title,
+            sections,
+         };
+         let body = build_page_body(msym, &spec, instance_id, window, app);
+         (spec.title, None, 2, body, footer)
       },
       Snapshot::CodeEditor(ed) => {
          let mut body = gpui::v_stack(10.0);

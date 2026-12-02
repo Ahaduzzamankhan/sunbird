@@ -20,6 +20,7 @@ use phoenix_sigs::{
 };
 
 use crate::{
+   Bundled,
    Error,
    zip::{
       self,
@@ -90,7 +91,7 @@ impl Target {
 pub fn build_patched_ipa<'a, S: Source + ?Sized>(
    ipa: &S,
    loader: &'a [u8],
-   plugins: &BTreeMap<String, String>,
+   plugins: &BTreeMap<String, Bundled>,
    mut emit: impl FnMut(Part<'a>) -> Result<(), Error>,
 ) -> Result<(), Error> {
    let records = zip::read_from(ipa)?;
@@ -137,8 +138,7 @@ pub fn build_patched_ipa<'a, S: Source + ?Sized>(
       )?;
    }
 
-   let bundle =
-      serde_json::to_vec(plugins).map_err(|err| Error::Host(format!("plugin bundle: {err}")))?;
+   let bundle = crate::bundle(plugins)?;
    let [loader_name, bundle_name] = added;
    stored(&mut writer, Entry::stored(loader_name, loader)?, &mut emit)?;
    stored(&mut writer, Entry::stored(bundle_name, bundle)?, &mut emit)?;

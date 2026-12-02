@@ -22,6 +22,8 @@ mod discord_version;
 mod edge_scroll;
 mod double_click;
 mod emoji;
+#[cfg(x86_desktop)]
+mod favorite_media;
 mod fetch;
 mod forward;
 mod gateway_send;
@@ -349,6 +351,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("server_tooltip", || server_tooltip::install(&image, &ix));
    feature("server_list", || server_list::install(&image, &ix));
    feature("avatar_viewer", || avatar_viewer::install(&image, &ix));
+   #[cfg(x86_desktop)]
+   feature("favorite_media", || favorite_media::install(&image, &ix));
    feature("icons", || icons::install(&image, &ix));
    feature("composer", || composer::install(&ix));
    feature("composer_buttons", || composer::buttons::install(&image, &ix));
@@ -795,6 +799,7 @@ impl Platform for Desktop {
          Tweak::KeepDmCalls => Hold::CallIdleOff(Timer::DmCall),
          Tweak::NoAfkMove => Hold::CallIdleOff(Timer::GuildAfk),
          Tweak::SaveAvatars => Hold::AvatarViewer,
+         Tweak::FavoriteMedia => Hold::FavoriteMedia,
          Tweak::CollapseChannels => Hold::CollapsedChannels,
          Tweak::StayAfterForward => Hold::StayAfterForward,
          Tweak::SpotifyKeepPlayingInVoice => Hold::Spotify(spotify::Tweak::NoAutoPause),
@@ -1050,13 +1055,12 @@ impl Platform for Desktop {
          Notice::UpdateAvailable(update) => {
             let mut parts = Vec::new();
             if let Some(version) = &update.loader {
-               #[cfg(not(target_os = "macos"))]
-               let hint = "restart to update";
-               #[cfg(target_os = "macos")]
-               let hint = match macos_loader_path() {
-                  Some(_) if macos_loader_is_installed(version) => "restart to apply",
-                  Some(_) => "apply in Sunbird Settings",
-                  None => "restart to update",
+               let hint = if loader_is_installed(version) {
+                  "restart to apply"
+               } else if recovery::installs_loader() {
+                  "apply in Sunbird Settings"
+               } else {
+                  "restart to update"
                };
                parts.push(format!("Sunbird {version} ({hint})"));
             }
@@ -1078,19 +1082,17 @@ impl Platform for Desktop {
       }
    }
 
-   #[cfg(target_os = "macos")]
    fn updates_loader(&self) -> bool {
-      macos_loader_path().is_some()
+      recovery::installs_loader()
    }
 
-   #[cfg(target_os = "macos")]
    fn update_loader(
       &self,
       slot: phoenix_runtime::update::Slot,
       version: &str,
       update: &phoenix_runtime::update::Update,
    ) {
-      let msg = update_macos_loader(&slot, version, update).unwrap_or_else(|msg| {
+      let msg = install_update(&slot, version, update).unwrap_or_else(|msg| {
          log::error!("loader update: {msg}");
          format!("Loader update failed: {msg}")
       });
@@ -1539,20 +1541,17 @@ fn macos_loader_path() -> Option<PathBuf> {
 
 // Only record successful in-app installs. The launcher's version file can
 // disagree with the loader on disk after a failed replacement.
-#[cfg(target_os = "macos")]
-static INSTALLED_MACOS_UPDATE: Mutex<Option<String>> = Mutex::new(None);
+static INSTALLED_UPDATE: Mutex<Option<String>> = Mutex::new(None);
 
-#[cfg(target_os = "macos")]
-fn macos_loader_is_installed(version: &str) -> bool {
-   INSTALLED_MACOS_UPDATE
+fn loader_is_installed(version: &str) -> bool {
+   INSTALLED_UPDATE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .as_deref()
       .is_some_and(|installed| installed >= version)
 }
 
-#[cfg(target_os = "macos")]
-fn update_macos_loader(
+fn install_update(
    slot: &phoenix_runtime::update::Slot,
    version: &str,
    update: &phoenix_runtime::update::Update,
@@ -1560,10 +1559,13 @@ fn update_macos_loader(
    use phoenix_runtime::update;
 
    slot.step(format!("Downloading Sunbird {version}..."));
-   recovery::install_loader(version, update)?;
-   *INSTALLED_MACOS_UPDATE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner) = Some(version.to_owned());
+   if !loader_is_installed(version) {
+      recovery::install_loader(version, update)?;
+      *INSTALLED_UPDATE
+         .lock()
+         .unwrap_or_else(PoisonError::into_inner) = Some(version.to_owned());
+   }
+
    let failed_plugins = update::stage_plugins(version, update);
    Ok(if failed_plugins.is_empty() {
       format!("Updated to Sunbird {version}. Restart Sunbird to apply.")

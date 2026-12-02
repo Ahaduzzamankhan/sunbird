@@ -4,12 +4,13 @@ name: discord
 # Discord's certificate, every locator finds its target (`sigscan check`),
 # props.in keeps its indices and the host name table numbers every name the
 # runtime uses. A passing build goes into web/discord.json through a pull
-# request the bot opens and auto-merge lands; phones read that file from main.
+# request the bot opens; phones and the site read that file from main. Someone
+# merges it after trying the build on a phone, since these checks miss
+# behaviour changes (layouts, hooks that resolve but misbehave).
 #
-# The bot is a GitHub App: its client ID is the BOT_CLIENT_ID repository
-# variable and its key the BOT_PRIVATE_KEY secret. It turns on auto-merge
-# itself because the merge queue never picks up an auto-merge that
-# GITHUB_TOKEN turned on.
+# The bot is a GitHub App (its client ID is the BOT_CLIENT_ID repository
+# variable and its key the BOT_PRIVATE_KEY secret) because pull requests that
+# GITHUB_TOKEN opens never run CI.
 on:
   schedule:
     - cron: '41 */6 * * *'
@@ -110,6 +111,5 @@ jobs:
           git push --force "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/$branch"
           if [ "$(gh pr view "$branch" --json state --jq .state 2>/dev/null)" != OPEN ]; then
             gh pr create --head "$branch" --base main --title "web: offer discord $VERSION" \
-              --body "Discord $VERSION is signed by Discord, passes \`sigscan check\`, keeps the props.in indices and has every host name the runtime uses."
+              --body "Discord $VERSION is signed by Discord, passes \`sigscan check\`, keeps the props.in indices and has every host name the runtime uses. Merge it after patching it on a phone (the site's version list has it once it's on the tracker) and checking that the bundled plugins and settings work, since merging offers it to every phone and makes it the site's default."
           fi
-          gh pr merge --auto "$branch"

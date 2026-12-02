@@ -89,6 +89,10 @@ names! {
       NoAfkMove = "no-afk-move",
       /// Avatars opened in the media viewer can be copied and saved.
       SaveAvatars = "save-avatars",
+      /// Images, image links and videos offer Discord's native GIF favorite
+      /// star: inline on Windows and x86-64 Linux, in the media viewer on
+      /// Android.
+      FavoriteMedia = "favorite-media",
       CollapseChannels = "collapse-channels",
       /// Forwarding to one destination keeps the current channel open.
       StayAfterForward = "stay-after-forward",

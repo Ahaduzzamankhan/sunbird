@@ -1803,8 +1803,16 @@ impl ui::Host for Guest {
    }
 
    fn add_double_tap(&mut self, tag: u32) -> Result<Resource<Mounted>, ui::UiError> {
+      self.add_double_tap_with_modifier(tag, None)
+   }
+
+   fn add_double_tap_with_modifier(
+      &mut self,
+      tag: u32,
+      modifier: Option<ui::TapModifier>,
+   ) -> Result<Resource<Mounted>, ui::UiError> {
       let id = next_id();
-      actions::add_tap(id, self.session.clone(), tag)?;
+      actions::add_tap(id, self.session.clone(), tag, modifier)?;
       self
          .table
          .push(Mounted::DoubleTap(id))

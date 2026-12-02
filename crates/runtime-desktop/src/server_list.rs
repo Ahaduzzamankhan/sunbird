@@ -59,17 +59,19 @@ pub struct Button {
    pub label: String,
 }
 
-/// `fn(out, &Rail, index, u32, bool, window, cx) -> out`. The two small
-/// arguments ride in whole registers or stack slots, so they pass through as
-/// `usize`.
+/// `fn(out, &Rail, index, u32, bool, window, cx) -> out`, with one more
+/// word before the window from build 2383. The small arguments ride in whole
+/// registers or stack slots, so all pass through as `usize`, and older builds
+/// never read the extra last one.
 type ItemFn = unsafe extern "C" fn(
    *mut RawAnyElement,
    *mut u8,
    usize,
    usize,
    usize,
-   *mut c_void,
-   *mut c_void,
+   usize,
+   usize,
+   usize,
 ) -> *mut RawAnyElement;
 
 /// `fn(out, &Rail, window, cx) -> out`, the list's render.
@@ -217,14 +219,15 @@ extern "C" fn item(
    index: usize,
    a3: usize,
    a4: usize,
-   window: *mut c_void,
-   cx: *mut c_void,
+   a5: usize,
+   a6: usize,
+   a7: usize,
 ) -> *mut RawAnyElement {
    // The jump is written just before `ORIGINAL` is set, all before Discord
    // runs.
    let original = *ORIGINAL.wait();
    // SAFETY: the trampoline runs the original with Phoenix's arguments.
-   let returned = unsafe { original(out, rail, index, a3, a4, window, cx) };
+   let returned = unsafe { original(out, rail, index, a3, a4, a5, a6, a7) };
    if index == HOME && !returned.is_null() {
       let _ = panic::catch_unwind(AssertUnwindSafe(|| decorate(returned)));
    }

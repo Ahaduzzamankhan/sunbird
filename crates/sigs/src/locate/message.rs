@@ -55,14 +55,13 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
    if helpers.len() < 2 {
       return Err(format!("{} message-content helpers", helpers.len()));
    }
-   let func = helpers
+   let common = helpers
       .iter()
       .map(Func::callers)
       .reduce(|common, parents| common.and(&parents))
-      .ok_or("no message-content helper")?
-      .one("MessageRow::render")?;
+      .ok_or("no message-content helper")?;
 
-   let (mut row, mut message) = (None, None);
+   let (mut row, mut message, mut inlined) = (None, None, None);
    for helper in helpers.iter() {
       // Flattened: arm64 ELF builds form the field address inside outlined
       // stubs.
@@ -70,7 +69,10 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
       let id = formatted(ix, &steps, &templates)
          .ok_or_else(|| format!("message-content helper {helper:?} formats no field"))?;
       match (rc_deref(ix, &steps), row) {
-         (Some(path), None) => row = Some((id, path)),
+         (Some(path), None) => {
+            row = Some((id, path));
+            inlined = Some(*helper);
+         },
          (Some(_), Some(_)) => return Err("two helpers take the row".to_owned()),
          (None, _) if message.is_some_and(|known| known != id) => {
             return Err("the message helpers format different fields".to_owned());
@@ -79,8 +81,19 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
       }
    }
    let (id, (rc, value)) = row.ok_or("no message-content helper takes the row")?;
+   let func = match common.one("MessageRow::render") {
+      Ok(func) => func.start,
+      // Build 2383 inlines the row's helper into the render, which only its
+      // dispatch table reaches.
+      Err(err) => {
+         inlined
+            .filter(|helper| helper.callers().is_empty() && takes_row(ix, helper, rc))
+            .ok_or(err)?
+            .start
+      },
+   };
    Ok(MessageRow {
-      func: func.start,
+      func,
       id,
       rc,
       value,
@@ -88,9 +101,22 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
    })
 }
 
+/// Whether `render` reads `row.rc` straight off its second argument, the
+/// row after the hidden return pointer, as `MessageRow::render` does.
+fn takes_row(ix: &Index<'_>, render: &Func<'_>, rc: usize) -> bool {
+   const HEAD: usize = 64;
+   let (Some(row), Ok(rc)) = (ix.isa.arg(1), isize::try_from(rc)) else {
+      return false;
+   };
+   !matches!(ix.isa, crate::index::Isa::Aarch64)
+      && render.steps().iter().take(HEAD).any(|step| {
+         matches!(step.op, Op::Load { base, offset, size: 8, .. } if base == row && offset == rc)
+      })
+}
+
 /// The stack pointer and the frame pointers the prologue sets from it, like
 /// Win64's `lea rbp, [rsp + n]` and arm64's `add x29, sp, #n`.
-fn frame(ix: &Index<'_>, steps: &[Step]) -> Vec<Reg> {
+pub(crate) fn frame(ix: &Index<'_>, steps: &[Step]) -> Vec<Reg> {
    const PROLOGUE: usize = 16;
    let sp = ix.isa.sp();
    let mut regs = vec![sp];
@@ -202,15 +228,22 @@ pub fn message_body(ix: &Index<'_>, render_row: usize) -> Found<MessageBody> {
       ix.isa.arg(0).ok_or("no first argument register")?,
       ix.isa.arg(1).ok_or("no second argument register")?,
    );
-   let func = ix
-      .literal(b"\x0fmessage-edited-")
-      .filter(|func| {
-         func
-            .callers()
-            .iter()
-            .any(|caller| caller.start == render_row)
-      })
-      .one("message body builder")?;
+   let called = |func: &Func<'_>| {
+      func
+         .callers()
+         .iter()
+         .any(|caller| caller.start == render_row)
+   };
+   let loaders = ix.literal(b"\x0fmessage-edited-");
+   // Build 2383 reaches the builder only through its dispatch table, like the
+   // render itself.
+   let func = if loaders.iter().any(called) {
+      loaders.filter(called).one("message body builder")?
+   } else {
+      loaders
+         .filter(|func| func.callers().is_empty())
+         .one("message body builder")?
+   };
    let steps = func.steps();
    let head = &steps[..steps.len().min(HEAD)];
 

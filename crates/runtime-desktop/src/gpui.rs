@@ -4,8 +4,9 @@
 //! `AnyElement`, `SharedString`) and Mana (`Switch`, `Button`, `TextBlock`,
 //! `ActionRow`) builders from unique string anchors during [`crate::prepare`] —
 //! no hardcoded addresses and no webview overlay. All controls render natively
-//! inside Discord's GPUI render tree with category tabs, rounded bordered
-//! cards, collapsible plugin settings dropdowns, and native select dropdowns.
+//! inside Discord's GPUI render tree with native sidebar pages, rounded
+//! bordered cards, collapsible plugin settings dropdowns, and native select
+//! dropdowns.
 
 use std::{
    cell::Cell,
@@ -313,7 +314,7 @@ type ActionRowFn = unsafe extern "C" fn(
 ) -> *mut RawDiv;
 /// Discord's `alloc_or_oom(align: usize, size: usize) -> *mut u8`.
 type AllocOrOomFn = unsafe extern "C" fn(usize, usize) -> *mut u8;
-#[cfg(windows)]
+#[cfg(x86_desktop)]
 type StyleDefaultFn = unsafe extern "C" fn(*mut u8) -> *mut u8;
 
 struct GpuiSymbols {
@@ -336,8 +337,10 @@ struct GpuiSymbols {
    button_new:       ButtonNewFn,
    action_row:       ActionRowFn,
    alloc_or_oom:     AllocOrOomFn,
-   #[cfg(windows)]
-   hover_style:      Option<(usize, StyleDefaultFn)>,
+   /// The hover box's slot and `StyleRefinement::default`, where not
+   /// inlined.
+   #[cfg(x86_desktop)]
+   hover_style:      Option<(usize, Option<StyleDefaultFn>)>,
    layout:           GpuiLayout,
 }
 
@@ -353,10 +356,41 @@ static SYMBOLS: OnceLock<GpuiSymbols> = OnceLock::new();
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub enum Tab {
    Plugins,
    Catalog,
    General,
+   Updater,
+}
+
+impl Tab {
+   pub(crate) const ALL: [Self; 4] = [Self::General, Self::Plugins, Self::Catalog, Self::Updater];
+
+   pub(crate) const fn title(self) -> &'static str {
+      match self {
+         Self::General => "Sunbird",
+         Self::Plugins => "Plugins",
+         Self::Catalog => "Plugin Catalog",
+         Self::Updater => "Updater",
+      }
+   }
+
+   pub(crate) const fn id(self) -> &'static str {
+      match self {
+         Self::General => "sunbird-settings",
+         Self::Plugins => "sunbird-plugins",
+         Self::Catalog => "sunbird-catalog",
+         Self::Updater => "sunbird-updater",
+      }
+   }
+}
+
+pub fn selected_tab() -> Tab {
+   UI_STATE.lock().unwrap_or_else(PoisonError::into_inner).tab
+}
+
+pub fn select_tab(tab: Tab) {
+   UI_STATE.lock().unwrap_or_else(PoisonError::into_inner).tab = tab;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -496,8 +530,7 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
    let _ = std::panic::catch_unwind(move || {
       match action {
          Action::SetTab(tab) => {
-            let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
-            ui.tab = tab;
+            select_tab(tab);
          },
          Action::SetFilter(filter) => {
             let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -601,12 +634,14 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
    } else {
       arm64_builders(ix)
    };
-   #[cfg(windows)]
+   #[cfg(x86_desktop)]
    let hover_style = found.as_ref().ok().and_then(|(gpui, layout, _)| {
       match crate::located::get("gpui::hover_style", || locate::gpui::hover_style(ix, gpui, layout)) {
          Ok(hover) => {
-            // SAFETY: the locator found the constructor with its Win64 return slot first.
-            let init = unsafe { std::mem::transmute::<usize, StyleDefaultFn>(hover.default) };
+            // SAFETY: the locator found the constructor with its return slot first.
+            let init = hover
+               .default
+               .map(|init| unsafe { std::mem::transmute::<usize, StyleDefaultFn>(init) });
             Some((hover.slot, init))
          },
          Err(err) => {
@@ -668,7 +703,7 @@ pub fn locate(ix: &crate::located::LazyIndex<'_>) -> bool {
          button_new:       std::mem::transmute::<usize, ButtonNewFn>(button_new),
          action_row:       std::mem::transmute::<usize, ActionRowFn>(action_row),
          alloc_or_oom:     std::mem::transmute::<usize, AllocOrOomFn>(alloc_or_oom),
-         #[cfg(windows)]
+         #[cfg(x86_desktop)]
          hover_style,
          layout:           found_layout,
       }
@@ -1226,12 +1261,45 @@ pub fn style_div(div: &mut RawDiv, f: impl FnOnce(&Style)) {
 /// Sets a fresh `Div`'s native hover background and gives GPUI a stable ID
 /// to store hover state against. Without the ID, pointer motion won't redraw it.
 #[cfg(windows)]
-#[expect(clippy::cast_ptr_alignment, reason = "the slot uses unaligned reads and writes")]
 pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
-   let Some(sym) = SYMBOLS.get() else { return };
-   let Some((slot, init)) = sym.hover_style else { return };
+   hover_style(div, id, |s| s.solid_background(color));
+}
+
+/// A fresh `Div`'s untouched base `StyleRefinement`, for builds that inline
+/// `StyleRefinement::default`. Its unset fields own nothing, so byte copies
+/// of it are independent defaults.
+#[cfg(x86_desktop)]
+fn unset_refinement() -> Option<&'static [u8]> {
+   static UNSET: OnceLock<Option<Box<[u8]>>> = OnceLock::new();
+   UNSET
+      .get_or_init(|| {
+         let sym = SYMBOLS.get()?;
+         // ponytail: leaks this one Div, nothing here drops a Div.
+         let mut div = Builder { sym }.raw_div();
+         // SAFETY: `div_style_mut` returns the live Div's boxed
+         // `StyleRefinement`, `style.bytes` long.
+         unsafe {
+            let ptr = (sym.div_style_mut)(&raw mut div);
+            (!ptr.is_null())
+               .then(|| std::slice::from_raw_parts(ptr, sym.layout.style.bytes).into())
+         }
+      })
+      .as_deref()
+}
+
+/// Sets a fresh `Div`'s native hover style through `f`, with an ID as in
+/// [`hover_background`]. Returns whether the style was set.
+#[cfg(x86_desktop)]
+#[expect(clippy::cast_ptr_alignment, reason = "the slot uses unaligned reads and writes")]
+pub fn hover_style(div: &mut RawDiv, id: &str, f: impl FnOnce(&Style)) -> bool {
+   let Some(sym) = SYMBOLS.get() else { return false };
+   let Some((slot, init)) = sym.hover_style else { return false };
+   let unset = if init.is_some() { None } else { unset_refinement() };
+   if init.is_none() && unset.is_none() {
+      return false;
+   }
    if !crate::modal::set_div_id(div, id) {
-      return;
+      return false;
    }
    // SAFETY: the live Div owns its Interactivity box. The locator bounds the
    // hover slot in that allocation and resolves the initializer for a
@@ -1243,17 +1311,22 @@ pub fn hover_background(div: &mut RawDiv, id: &str, color: [f32; 4]) {
          .cast::<*mut u8>()
          .read_unaligned();
       if inter.is_null() {
-         return;
+         return false;
       }
       let slot = inter.add(slot).cast::<*mut u8>();
       if !slot.read_unaligned().is_null() {
-         return;
+         return false;
       }
       let hover = (sym.alloc_or_oom)(8, sym.layout.style.bytes);
-      init(hover);
-      Style { ptr: hover, at: &sym.layout.style }.solid_background(color);
+      if let Some(init) = init {
+         init(hover);
+      } else if let Some(unset) = unset {
+         std::ptr::copy_nonoverlapping(unset.as_ptr(), hover, unset.len());
+      }
+      f(&Style { ptr: hover, at: &sym.layout.style });
       slot.write_unaligned(hover);
    }
+   true
 }
 
 pub fn v_stack(gap_px: f32) -> Option<RawDiv> {
@@ -2161,43 +2234,29 @@ pub fn render_sunbird_page(
 
    let mut root = b.v_stack(16.0);
 
-   // 1. Header + Category Tab Bar
+   // Keep page navigation available when the native category cannot be decoded.
    root = b.push_div(root, render_header(&b, plugins.len(), enabled_count));
 
-   let variant_for = |t: Tab| {
-      if ui.tab == t {
-         BtnVariant::Primary
-      } else {
-         BtnVariant::Secondary
+   if !crate::settings::has_sidebar_pages() {
+      let mut tab_bar = b.h_row(8.0, false);
+      for tab in Tab::ALL {
+         let variant = if ui.tab == tab {
+            BtnVariant::Primary
+         } else {
+            BtnVariant::Secondary
+         };
+         tab_bar = b.push_button(
+            tab_bar,
+            tab.id(),
+            tab.title(),
+            variant,
+            BtnSize::Small,
+            Action::SetTab(tab),
+         );
       }
-   };
-   let mut tab_bar = b.h_row(8.0, false);
-   tab_bar = b.push_button(
-      tab_bar,
-      "sunbird-tab-general",
-      "General & Updates",
-      variant_for(Tab::General),
-      BtnSize::Small,
-      Action::SetTab(Tab::General),
-   );
-   tab_bar = b.push_button(
-      tab_bar,
-      "sunbird-tab-plugins",
-      &format!("Plugins ({})", plugins.len()),
-      variant_for(Tab::Plugins),
-      BtnSize::Small,
-      Action::SetTab(Tab::Plugins),
-   );
-   tab_bar = b.push_button(
-      tab_bar,
-      "sunbird-tab-catalog",
-      "Plugin Catalog",
-      variant_for(Tab::Catalog),
-      BtnSize::Small,
-      Action::SetTab(Tab::Catalog),
-   );
-   root = b.push_div(root, tab_bar);
-   root = b.push_div(root, b.divider());
+      root = b.push_div(root, tab_bar);
+      root = b.push_div(root, b.divider());
+   }
 
    // 2. Active Category Content
    match ui.tab {
@@ -2212,6 +2271,9 @@ pub fn render_sunbird_page(
       },
       Tab::General => {
          root = render_general_tab(&b, root);
+      },
+      Tab::Updater => {
+         root = b.push_div(root, updates_card(&b));
       },
    }
 
@@ -2563,7 +2625,7 @@ fn render_plugins_tab(
       .map(|plugin| plugin_card(b, plugin))
       .collect();
    let empty = if plugins.is_empty() {
-      "Open the Plugin Catalog tab to install plugins."
+      "Open Plugin Catalog to install plugins."
    } else {
       "No plugins match the current filters."
    };
@@ -3117,8 +3179,6 @@ fn render_general_tab(b: &Builder, mut root: RawDiv) -> RawDiv {
    root = b.push_div(root, developer_card(b));
    root = section_title(b, root, "Startup");
    root = b.push_div(root, startup_card(b));
-   root = section_title(b, root, "Updates");
-   root = b.push_div(root, updates_card(b));
    root
 }
 
@@ -3278,11 +3338,7 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
             Some(version) => {
                let updates_loader = phoenix_runtime::platform()
                   .is_some_and(<dyn phoenix_runtime::Platform>::updates_loader);
-               #[cfg(target_os = "macos")]
-               let loader_installed = crate::macos_loader_is_installed(version);
-               #[cfg(not(target_os = "macos"))]
-               let loader_installed = false;
-               let hint = if loader_installed {
+               let hint = if crate::loader_is_installed(version) {
                   " (restart to apply)"
                } else if updates_loader {
                   ""
@@ -3304,9 +3360,8 @@ fn updates_card_state() -> (String, &'static str, BtnVariant, Action) {
          );
       }
       if let Some(version) = found.loader {
-         #[cfg(target_os = "macos")]
-         if crate::macos_loader_path().is_some() {
-            if crate::macos_loader_is_installed(&version) {
+         if crate::recovery::installs_loader() {
+            if crate::loader_is_installed(&version) {
                return (
                   "Restart Sunbird to apply the installed update.".to_owned(),
                   "Check for Updates",

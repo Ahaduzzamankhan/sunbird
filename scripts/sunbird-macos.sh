@@ -176,8 +176,12 @@ if [ -n "\$crc" ] && [ "\${1:-}" != --update ] && [ -z "\${SUNBIRD_SELF_UPDATED:
 fi
 unset SUNBIRD_SELF_UPDATED
 if [ -n "\$version" ] && { [ ! -f "\$home/libphoenix.dylib" ] || [ "\$version" != "\$(cat "\$home/version" 2>/dev/null)" ]; }; then
+   # dyld refuses to start Discord when the inserted library isn't one, so a
+   # captive portal's page must never replace it.
+   want=\$(printf '%s\\n' "\$manifest" | sed -n 's/.*"libphoenix-macos-arm64.dylib": *\([0-9]*\).*/\1/p')
    tmp=\$(mktemp "\$home/libphoenix.dylib.XXXXXX")
-   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/libphoenix-macos-arm64.dylib"; then
+   if fetch --max-time 60 -o "\$tmp" "\$site/plugins/libphoenix-macos-arm64.dylib" &&
+      [ -n "\$want" ] && [ "\$(crc32 "\$tmp")" = "\$want" ]; then
       mv "\$tmp" "\$home/libphoenix.dylib"
       echo "\$version" >"\$home/version"
    else
