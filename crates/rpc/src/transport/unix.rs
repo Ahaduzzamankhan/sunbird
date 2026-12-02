@@ -273,8 +273,12 @@ impl super::Stream for Connection {
 
 #[cfg(test)]
 mod tests {
+   #[cfg(any(target_os = "linux", target_os = "android"))]
    use std::{
       ffi::OsString,
+      os::unix::ffi::OsStringExt as _,
+   };
+   use std::{
       fs,
       io::{
          Read,
@@ -283,7 +287,6 @@ mod tests {
       os::{
          fd::IntoRawFd as _,
          unix::{
-            ffi::OsStringExt as _,
             fs::PermissionsExt as _,
             net::UnixListener,
          },
@@ -345,6 +348,9 @@ mod tests {
       assert!(!dir.join("discord-ipc-0").exists(), "the socket stayed behind");
    }
 
+   // APFS rejects a filename that is not valid UTF-8, so only Linux can hold
+   // the directory this exercises.
+   #[cfg(any(target_os = "linux", target_os = "android"))]
    #[test]
    fn a_directory_that_is_not_utf8_is_skipped() {
       let dir = temp_dir("utf8");
