@@ -21,17 +21,15 @@ def main [web: path, --only: string] {
       {android: armeabi-v7a, rust: armv7-linux-androideabi, name: armv7}
    ]
    for abi in ($abis | where {|abi| $only == null or $only == $abi.name }) {
+      # sunhook-sys's build script copies libshadowhook_nothing.so next to the loader, but CI's
+      # cache restores neither that copy nor its build output, and a cached build script never
+      # runs again, so make it run.
+      ^cargo clean --release --target $abi.rust -p sunhook-sys
       with-env {$"BINDGEN_EXTRA_CLANG_ARGS_($abi.rust)": $"--target=($abi.rust)($API) --sysroot=($sysroot)"} {
          ^cargo ndk -t $abi.android -P $API --link-builtins build --release -p phoenix-loader
       }
       let release = $root | path join target $abi.rust release
-      # sunhook-sys's build script also copies it into $release, but CI's cache restores only
-      # build/, and a cached build script never runs again to redo that copy.
-      let probe = glob $"($release)/build/sunhook-sys-*/out/libshadowhook_nothing.so"
-         | each {|path| ls $path | first }
-         | sort-by modified
-         | last
-         | get name
+      let probe = $release | path join libshadowhook_nothing.so
       cp ($release | path join libphoenix.so) ($plugins | path join $"libphoenix-android-($abi.name).so")
       cp $probe ($plugins | path join $"libshadowhook_nothing-($abi.name).so")
    }

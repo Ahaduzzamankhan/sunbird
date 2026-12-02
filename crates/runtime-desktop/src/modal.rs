@@ -405,6 +405,7 @@ enum ActiveModal {
 /// dialog draws as the page it is.
 enum Snapshot {
    Page(PageModalSpec),
+   Choice(PageModalSpec),
    CodeEditor(CodeEditorModal),
    InstallUrl(InstallUrlModal),
 }
@@ -822,9 +823,8 @@ impl ModalState {
 
 fn snapshot_modal(modal: &mut ActiveModal, take_init: bool) -> Snapshot {
    match modal {
-      ActiveModal::Page { spec, .. } | ActiveModal::Choice { spec, .. } => {
-         Snapshot::Page(spec.clone())
-      },
+      ActiveModal::Page { spec, .. } => Snapshot::Page(spec.clone()),
+      ActiveModal::Choice { spec, .. } => Snapshot::Choice(spec.clone()),
       ActiveModal::CodeEditor(ed) => {
          Snapshot::CodeEditor(CodeEditorModal {
             plugin:       ed.plugin.clone(),
@@ -1114,23 +1114,16 @@ pub struct PageField {
 /// The Sunbird page's search box, which keeps its text while the page is
 /// closed.
 pub fn search_field(app: *mut c_void, window: *mut c_void) -> Option<PageField> {
+   const PLACEHOLDER: &str = "Search for a plugin...";
    let tf = FIELD_SYM.get()?;
    // SAFETY: called from the settings section's render on the GPUI main
    // thread, with its live `app` and `window`.
-   let ent =
-      unsafe { ensure_field_entity(app, window, FieldSlot::Search, "Search for a plugin...") }?;
+   let ent = unsafe { ensure_field_entity(app, window, FieldSlot::Search, PLACEHOLDER) }?;
    // SAFETY: as above, and the field's entity is not leased while the section
    // renders.
    let text = unsafe { read_field_text(app, &ent) }.unwrap_or_default();
-   // SAFETY: builds a hosted `TextInput` from `&Entity<FieldState>` in a
-   // buffer that fits it, and moves it into an `AnyElement`.
-   let element = unsafe {
-      let mut ti = RawTextInput::zeroed();
-      (tf.text_input_new)(&raw mut ti, &raw const ent);
-      let mut any = MaybeUninit::<RawAnyElement>::uninit();
-      (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
-      any.assume_init()
-   };
+   // SAFETY: `ent` is the live search field's entity.
+   let element = unsafe { field_element(tf, ent, None, PLACEHOLDER) };
    Some(PageField { element, text })
 }
 
@@ -2446,8 +2439,11 @@ unsafe fn new_field_entity(
          ent.id_lo,
          ent.id_hi,
       );
-      if !field.is_null() && field as usize != 1 {
-         for slot in tf.layout.placeholders {
+      if !field.is_null()
+         && field as usize != 1
+         && let Some(slots) = tf.layout.placeholders
+      {
+         for slot in slots {
             field
                .cast::<u8>()
                .add(slot)
@@ -2732,6 +2728,7 @@ const ALIGN_START: u8 = 2;
 
 /// Lines the plugin code editor shows; it scrolls past them.
 const EDITOR_ROWS: u8 = 30;
+const CODE_PLACEHOLDER: &str = "// Plugin JavaScript source...";
 /// Rows of a multiline setting's field.
 const SETTING_ROWS: u8 = 8;
 
@@ -3539,6 +3536,7 @@ unsafe fn page_field(
       on_change,
    } = *spec;
    let tf = FIELD_SYM.get()?;
+   let rows = multiline.then_some(SETTING_ROWS);
 
    ensure_page_field(app, window, id, multiline, placeholder)?;
 
@@ -3570,7 +3568,7 @@ unsafe fn page_field(
       drop(fields);
       // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
       // app, and `multiline` matches the field's section shape.
-      return Some(unsafe { page_text_input(tf, entity, multiline) });
+      return Some(unsafe { field_element(tf, entity, rows, placeholder) });
    }
 
    // SAFETY: `app` is live and `entity` is mapped in its entity map.
@@ -3579,7 +3577,7 @@ unsafe fn page_field(
    if unsafe { field_has_pending(tf, field) } {
       // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
       // app, and `multiline` matches the field's section shape.
-      return Some(unsafe { page_text_input(tf, entity, multiline) });
+      return Some(unsafe { field_element(tf, entity, rows, placeholder) });
    }
 
    // SAFETY: as above.
@@ -3587,7 +3585,7 @@ unsafe fn page_field(
       log::warn!("page field {id}: native text read failed");
       // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
       // app, and `multiline` matches the field's section shape.
-      return Some(unsafe { page_text_input(tf, entity, multiline) });
+      return Some(unsafe { field_element(tf, entity, rows, placeholder) });
    };
 
    let changed = {
@@ -3595,7 +3593,7 @@ unsafe fn page_field(
       let Some(field) = fields.get_mut(id) else {
          // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI
          // app, and `multiline` matches the field's section shape.
-         return Some(unsafe { page_text_input(tf, entity, multiline) });
+         return Some(unsafe { field_element(tf, entity, rows, placeholder) });
       };
       let changed = if let Some(written) = field.written.take() {
          let changed = text != written;
@@ -3619,23 +3617,31 @@ unsafe fn page_field(
 
    // SAFETY: `entity` is a live `Entity<FieldState>` mapped in this GPUI app,
    // and `multiline` matches the field's section shape.
-   Some(unsafe { page_text_input(tf, entity, multiline) })
+   Some(unsafe { field_element(tf, entity, rows, placeholder) })
 }
 
-unsafe fn page_text_input(
+/// A hosted `TextArea` `rows` lines tall, or a `TextInput` without `rows`,
+/// for `entity`. Builds from 2383 keep `placeholder` in the element rather
+/// than the field.
+unsafe fn field_element(
    tf: &TextFieldSymbols,
    entity: RawEntity,
-   multiline: bool,
+   rows: Option<u8>,
+   placeholder: &'static str,
 ) -> RawAnyElement {
    let mut any = MaybeUninit::<RawAnyElement>::uninit();
-   if multiline {
+   if let Some(lines) = rows {
       let mut ta = RawTextArea::zeroed();
       // SAFETY: `entity` is a live handle and `ta` is a zeroed local the
       // constructor writes an initialised `RawTextArea` into.
       unsafe { (tf.text_area_new)(&raw mut ta, &raw const entity) };
       if let Some(rows) = tf.layout.text_area_rows {
-         ta.put(rows, [1u8, SETTING_ROWS]);
-         ta.put(rows + 2, [1u8, SETTING_ROWS]);
+         ta.put(rows, [1u8, lines]);
+         ta.put(rows + 2, [1u8, lines]);
+      }
+      // The constructor leaves the slot `None`, so nothing is dropped.
+      if let Some(slot) = tf.layout.text_area_placeholder {
+         ta.put(slot, SharedString::from_static(placeholder));
       }
       // SAFETY: constructor initialized `ta`; `text_area_into_any` initializes
       // all of `any` before it is read.
@@ -3645,6 +3651,9 @@ unsafe fn page_text_input(
       // SAFETY: `entity` is a live handle and `ti` is a zeroed local the
       // constructor writes an initialised `RawTextInput` into.
       unsafe { (tf.text_input_new)(&raw mut ti, &raw const entity) };
+      if let Some(slot) = tf.layout.text_input_placeholder {
+         ti.put(slot, SharedString::from_static(placeholder));
+      }
       // SAFETY: constructor initialized `ti`; `text_input_into_any` initializes
       // all of `any` before it is read.
       unsafe { (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti) };
@@ -3698,6 +3707,48 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          }
          (spec.title, None, 3, body, footer)
       },
+      Snapshot::Choice(spec) => {
+         // A dialog's options are its footer buttons, the first one rightmost
+         // like Discord's own confirms. A picker keeps its list in the body.
+         // Either closes from the header's X.
+         let dialog = spec
+            .sections
+            .iter()
+            .any(|section| matches!(section, ModalSection::Text { .. }));
+         let mut sections = Vec::with_capacity(spec.sections.len());
+         let mut footer = Vec::new();
+         for section in spec.sections {
+            match section {
+               ModalSection::Buttons { buttons, .. } if dialog => {
+                  for (index, button) in buttons.into_iter().enumerate().rev() {
+                     let variant = if button.danger {
+                        BtnVariant::Critical
+                     } else if index == 0 {
+                        BtnVariant::Primary
+                     } else {
+                        BtnVariant::Secondary
+                     };
+                     if let Some(btn) = make_modal_button(
+                        &format!("sunbird-choice-{index}"),
+                        &button.label,
+                        variant,
+                        BtnSize::Medium,
+                        ModalAction::PageButton(button.on_press),
+                     ) {
+                        footer.push(btn);
+                     }
+                  }
+               },
+               other => sections.push(other),
+            }
+         }
+         let spec = PageModalSpec {
+            title: spec.title,
+            sections,
+         };
+         let body = build_page_body(msym, &spec, instance_id, window, app);
+         (spec.title, None, 2, body, footer)
+      },
       Snapshot::CodeEditor(ed) => {
          let mut body = gpui::v_stack(10.0);
          if let Some(ref mut b) = body {
@@ -3723,14 +3774,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                   *b = gpui::push_div(std::mem::replace(b, RawDiv::zeroed()), view);
                }
             } else if let Some(tf) = FIELD_SYM.get()
-               && let Some(ent) = unsafe {
-                  ensure_field_entity(
-                     app,
-                     window,
-                     FieldSlot::Code,
-                     "// Plugin JavaScript source...",
-                  )
-               }
+               && let Some(ent) =
+                  unsafe { ensure_field_entity(app, window, FieldSlot::Code, CODE_PLACEHOLDER) }
             {
                if let Some(init) = &ed.pending_init {
                   // SAFETY: `app` is live and `ent` is its field.
@@ -3738,21 +3783,10 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                   // SAFETY: `field` is the live `FieldState` behind `ent`.
                   unsafe { write_field_pending(tf, field, init) };
                }
-               // SAFETY: constructs hosted `TextArea` from
-               // `&Entity<FieldState>` in a buffer that fits it and converts to
-               // `AnyElement`.
-               let mut ta_any = unsafe {
-                  let mut ta = RawTextArea::zeroed();
-                  (tf.text_area_new)(&raw mut ta, &raw const ent);
-                  // Unset, Mana shows a few lines; fix it at a page of code.
-                  if let Some(rows) = tf.layout.text_area_rows {
-                     ta.put(rows, [1u8, EDITOR_ROWS]);
-                     ta.put(rows + 2, [1u8, EDITOR_ROWS]);
-                  }
-                  let mut any = MaybeUninit::<RawAnyElement>::uninit();
-                  (tf.text_area_into_any)(any.as_mut_ptr(), &raw mut ta);
-                  any.assume_init()
-               };
+               // Unset, Mana shows a few lines; fix it at a page of code.
+               // SAFETY: `ent` is the live editor field's entity.
+               let mut ta_any =
+                  unsafe { field_element(tf, ent, Some(EDITOR_ROWS), CODE_PLACEHOLDER) };
                if let Some(mut wrap) = gpui::v_stack(4.0) {
                   gpui::style_div(&mut wrap, |s| {
                      s.length(s.at.size[0], W_FULL);
@@ -3824,14 +3858,14 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
          let mut body = gpui::v_stack(10.0);
          if let Some(ref mut b) = body {
             gpui::style_div(b, |s| s.length(s.at.size[0], W_FULL));
+            let placeholder = match &inst.target {
+               FieldTarget::Install => "https://example.com/plugin.js",
+               FieldTarget::Setting(_) => "Leave empty to clear",
+               FieldTarget::Prompt(_) => "",
+            };
             if let Some(tf) = FIELD_SYM.get()
-               && let Some(ent) = unsafe {
-                  ensure_field_entity(app, window, FieldSlot::Url, match &inst.target {
-                     FieldTarget::Install => "https://example.com/plugin.js",
-                     FieldTarget::Setting(_) => "Leave empty to clear",
-                     FieldTarget::Prompt(_) => "",
-                  })
-               }
+               && let Some(ent) =
+                  unsafe { ensure_field_entity(app, window, FieldSlot::Url, placeholder) }
             {
                if let Some(init) = &inst.pending_init {
                   // SAFETY: `app` is live and `ent` is its field.
@@ -3839,15 +3873,8 @@ fn build_overlay(window: *mut c_void, app: *mut c_void) -> Option<RawDiv> {
                   // SAFETY: `field` is the live `FieldState` behind `ent`.
                   unsafe { write_field_pending(tf, field, init) };
                }
-               // SAFETY: constructs hosted `TextInput` from `&Entity<FieldState>`
-               // in a buffer that fits it and converts to `AnyElement`.
-               let mut ti_any = unsafe {
-                  let mut any = MaybeUninit::<RawAnyElement>::uninit();
-                  let mut ti = RawTextInput::zeroed();
-                  (tf.text_input_new)(&raw mut ti, &raw const ent);
-                  (tf.text_input_into_any)(any.as_mut_ptr(), &raw mut ti);
-                  any.assume_init()
-               };
+               // SAFETY: `ent` is the live URL field's entity.
+               let mut ti_any = unsafe { field_element(tf, ent, None, placeholder) };
                if let Some(mut wrap) = gpui::v_stack(4.0) {
                   gpui::style_div(&mut wrap, |s| s.length(s.at.size[0], W_FULL));
                   if gpui::push_any(&mut wrap, &mut ti_any) {

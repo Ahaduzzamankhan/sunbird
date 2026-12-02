@@ -35,15 +35,18 @@ pub fn composer_buttons(ix: &Index<'_>) -> Found<usize> {
 /// patch jumping there unconditionally.
 ///
 /// After the `gift-button.wrap` id, the button's block stores `Some` (`1`) in
-/// an `Option` and jumps past the `None` store, a zero stored to the stack.
-/// The first branch to just before that store skips the button. On x86 it is
-/// a `jne rel32`, patched to `nop; jmp` with the same displacement, its two
-/// opcode bytes in one word so the rewrite is one atomic store.
+/// an `Option` and jumps past the `None` store, a zero stored to the stack
+/// (build 2383 reloads a register between the store and the jump). The first
+/// branch to just before that store skips the button. On x86 it is a `jne
+/// rel32`, patched to `nop; jmp` with the same displacement, its two opcode
+/// bytes in one word so the rewrite is one atomic store.
 pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
    /// How many steps after the id the `Some` store comes.
    const BLOCK: usize = 128;
    /// How far before the `None` store the skipped button may end.
    const SKIP: usize = 0x20;
+   /// How many steps after the `Some` store its jump may come.
+   const GAP: usize = 3;
    // Windows build gb71ec80 pools the id without a NUL, so `literal` misses it.
    let ids = ix
       .text(b"gift-button.wrap")
@@ -79,7 +82,11 @@ pub fn composer_gift(ix: &Index<'_>) -> Found<CodePatch> {
    };
    let after = (at..steps.len().min(at + BLOCK).saturating_sub(1))
       .find_map(|index| {
-         match steps[index + 1].op {
+         let next = steps[index + 1..]
+            .iter()
+            .take(GAP)
+            .find(|step| matches!(step.op, Op::Jump(_) | Op::Call(_) | Op::Branch(_)))?;
+         match next.op {
             Op::Jump(after) if stores_one(index) => Some(after),
             _ => None,
          }

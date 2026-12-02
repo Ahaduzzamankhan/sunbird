@@ -52,8 +52,11 @@ use crate::{
 /// (verified at `0x14a741c1f`: `mov edx, [r12 + 0x34]`).
 const ROW_COLORS_MUTED_DELTA: usize = 0x34;
 
+/// Three arguments before build 2383 and six from it ([`settings::DeleteIds`]).
+/// Passing six to older builds only hands them registers and stack slots they
+/// never read.
 type OptimisticDeleteFn =
-   unsafe extern "C" fn(store: *mut c_void, args: *const *const u64, meta: *const c_void) -> u8;
+   unsafe extern "C" fn(store: *mut c_void, a1: u64, a2: u64, a3: u64, s0: u64, s1: u64) -> u8;
 
 /// Six arguments up to build 2383, which adds a seventh. Passing it to older
 /// builds only hands them a stack slot they never read.
@@ -154,7 +157,7 @@ enum CacheEntry {
 
 static ORIG_RENDER_ROW: OnceLock<RenderRowFn> = OnceLock::new();
 static ORIG_BUILD_BODY: OnceLock<BuildMessageBodyFn> = OnceLock::new();
-static ORIG_OPT_DELETE: [OnceLock<OptimisticDeleteFn>; MAX_DELETES] =
+static ORIG_OPT_DELETE: [OnceLock<(OptimisticDeleteFn, settings::DeleteIds)>; MAX_DELETES] =
    [const { OnceLock::new() }; MAX_DELETES];
 static MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 /// `[row + ROW_RC] + ROW_VALUE` is the row's live `Message`.
@@ -162,6 +165,19 @@ static ROW_RC: AtomicUsize = AtomicUsize::new(0);
 static ROW_VALUE: AtomicUsize = AtomicUsize::new(0);
 static BODY_MSG_ID_OFFSET: AtomicUsize = AtomicUsize::new(0);
 static ROW_COLORS_OFFSET: AtomicUsize = AtomicUsize::new(0);
+/// Whether the hooked render returns an `AnyElement` that rows may be wrapped
+/// in. Wrapping any other element corrupts it ([`MessageRow::any_element`]).
+static WRAPS_ROWS: AtomicBool = AtomicBool::new(false);
+
+fn wraps_rows(row: &phoenix_sigs::locate::message::MessageRow) -> bool {
+   if !row.any_element {
+      log::warn!(
+         "desktop accessories: this build's row render returns no AnyElement, so rows get no \
+          accessories or double clicks"
+      );
+   }
+   row.any_element
+}
 /// JS plugins' `addMessageAccessory` registrations.
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -488,6 +504,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    MSG_ID_OFFSET.store(row.id, Ordering::Release);
    ROW_RC.store(row.rc, Ordering::Release);
    ROW_VALUE.store(row.value, Ordering::Release);
+   WRAPS_ROWS.store(wraps_rows(&row), Ordering::Release);
 
    // SAFETY: runs from `prepare` before Discord threads execute;
    // `render_row_detour` matches `MessageRow::render`'s exact 11-argument sret
@@ -671,7 +688,7 @@ unsafe extern "C" fn render_row_detour(
 /// Wraps the row `sret` rendered for `message_id` with the accessories
 /// plugins returned for it.
 fn decorate(sret: *mut RawAnyElement, message_id: u64) {
-   if message_id == 0 {
+   if message_id == 0 || !WRAPS_ROWS.load(Ordering::Acquire) {
       return;
    }
    double_click::wrap_row(sret, message_id);
@@ -714,13 +731,13 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
    })
    .map(|found| {
          if crate::X86_CODE {
-            vec![found.sibling]
+            (vec![found.sibling], found.sibling_ids)
          } else {
-            found.deletes
+            (found.deletes, found.deletes_ids)
          }
       });
-   let funcs = match found {
-      Ok(funcs) => funcs,
+   let (funcs, ids) = match found {
+      Ok(found) => found,
       Err(err) => {
          log::warn!("desktop accessories: {err}, skipping optimistic delete hook");
          return;
@@ -728,7 +745,7 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
    };
    for (index, &func) in funcs.iter().take(MAX_DELETES).enumerate() {
       // SAFETY: runs from `prepare` before Discord threads execute; each
-      // detour matches the store delete's `(store, args, meta) -> bool` ABI.
+      // detour forwards every argument of the store delete, either form.
       let Some(orig) = (unsafe {
          crate::hook::<OptimisticDeleteFn>(
             image,
@@ -739,7 +756,7 @@ pub fn install_optimistic_delete(image: &Image<'static>, ix: &crate::located::La
       }) else {
          continue;
       };
-      let _ = ORIG_OPT_DELETE[index].set(orig);
+      let _ = ORIG_OPT_DELETE[index].set((orig, ids));
       log::info!("desktop accessories: hooked same-client optimistic delete @ {func:#x}");
    }
 }
@@ -754,31 +771,43 @@ const DETOURS: [OptimisticDeleteFn; MAX_DELETES] = [
 
 unsafe extern "C" fn optimistic_delete_detour<const N: usize>(
    store: *mut c_void,
-   args: *const *const u64,
-   meta: *const c_void,
+   a1: u64,
+   a2: u64,
+   a3: u64,
+   s0: u64,
+   s1: u64,
 ) -> u8 {
-   if !args.is_null() {
-      // SAFETY: `args` points to `[&channel_id, &message_id]` in
-      // `Command::DeleteMessage`.
-      let (ch_ptr, msg_ptr) = unsafe { (ptr::read(args), ptr::read(args.add(1))) };
-      if !ch_ptr.is_null() && !msg_ptr.is_null() {
-         let (channel_id, message_id) = unsafe { (ptr::read(ch_ptr), ptr::read(msg_ptr)) };
-         if channel_id != 0
-            && message_id != 0
-            && std::panic::catch_unwind(|| {
-               phoenix_runtime::gateway::check_optimistic_delete(channel_id, message_id)
-            })
-            .unwrap_or(false)
-         {
-            return 0;
-         }
-      }
-   }
-   let Some(orig) = ORIG_OPT_DELETE[N].get().copied() else {
+   let Some(&(orig, ids)) = ORIG_OPT_DELETE[N].get() else {
       return 0;
    };
+   let (ch_ptr, msg_ptr) = match ids {
+      settings::DeleteIds::Array => {
+         let args = a1 as *const *const u64;
+         if args.is_null() {
+            (ptr::null(), ptr::null())
+         } else {
+            // SAFETY: `args` points to `[&channel_id, &message_id]` in
+            // `Command::DeleteMessage`.
+            unsafe { (ptr::read(args), ptr::read(args.add(1))) }
+         }
+      },
+      settings::DeleteIds::Args => (a3 as *const u64, s0 as *const u64),
+   };
+   if !ch_ptr.is_null() && !msg_ptr.is_null() {
+      // SAFETY: both point to the caller's live `u64` ids for this call.
+      let (channel_id, message_id) = unsafe { (ptr::read(ch_ptr), ptr::read(msg_ptr)) };
+      if channel_id != 0
+         && message_id != 0
+         && std::panic::catch_unwind(|| {
+            phoenix_runtime::gateway::check_optimistic_delete(channel_id, message_id)
+         })
+         .unwrap_or(false)
+      {
+         return 0;
+      }
+   }
    // SAFETY: forwards all arguments verbatim to the original optimistic delete.
-   unsafe { orig(store, args, meta) }
+   unsafe { orig(store, a1, a2, a3, s0, s1) }
 }
 
 #[cfg(test)]
@@ -869,6 +898,7 @@ mod arm64 {
       };
       let _ = ORIG.set(orig);
       let _ = ROW.set(row);
+      super::WRAPS_ROWS.store(super::wraps_rows(&row), std::sync::atomic::Ordering::Release);
       log::info!("desktop accessories: hooked MessageRow render {row:x?}");
       super::install_body_tint(image, ix, row.func);
    }
@@ -974,7 +1004,7 @@ mod arm64 {
       };
       crate::headers::arm64::clear_last_name_node();
       RENDERING.with(|slot| slot.set(prev));
-      if valid {
+      if valid && super::WRAPS_ROWS.load(std::sync::atomic::Ordering::Acquire) {
          if active() {
             decorate(&raw mut out, id);
          }

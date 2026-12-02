@@ -2,8 +2,9 @@
 //!
 //! Headers are Discord's own node trees. Each display mode's row builder loads
 //! the `header-app-tag-` element id template and adds the author's name with
-//! one `child_node(node, child)` call, passing what a producer only the
-//! builders call returned. Decorations are drawn as Discord's node SVG leaves.
+//! one `child_node(node, child)` call, itself or in a helper only it calls,
+//! passing what a producer only the builders call returned. Decorations are
+//! drawn as Discord's node SVG leaves.
 
 use crate::{
    Found,
@@ -68,7 +69,7 @@ impl MessageHeader {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeaderSite {
    pub site:     usize,
-   /// The row builder making the call.
+   /// The row builder making the call, itself or through a helper.
    pub builder:  usize,
    /// The function whose result is the name wrapper.
    pub producer: usize,
@@ -202,8 +203,49 @@ fn is_child_node(ix: &Index<'_>, func: usize) -> bool {
    tags.iter().any(|tag| handles.contains(&(tag + 8)))
 }
 
-/// The one call in `steps`, `builder`'s, adding what a producer called only by
-/// `builders` returned with `child_node`.
+/// The nearest call before `steps[at]` whose result `reg` holds there, as
+/// `(index, callee)`.
+fn feeder(isa: Isa, steps: &[Step], at: usize, reg: Reg) -> Option<(usize, usize)> {
+   (0..at)
+      .rev()
+      .filter(|&from| flow::calls(&steps[from]))
+      .find_map(|from| {
+         let Op::Call(callee) = steps[from].op else {
+            return None;
+         };
+         let mut fed = false;
+         flow::follow(isa, &steps[from + 1..=at], isa.ret(), |step, holds| {
+            if step.at == steps[at].at {
+               fed = holds(reg);
+            }
+         });
+         fed.then_some((from, callee))
+      })
+}
+
+/// Whether `reg` holds at `steps[at]` what `entry` held on entry.
+fn carries(isa: Isa, steps: &[Step], at: usize, entry: Reg, reg: Reg) -> bool {
+   let mut kept = false;
+   flow::follow(isa, &steps[..=at], entry, |step, holds| {
+      if step.at == steps[at].at {
+         kept = holds(reg);
+      }
+   });
+   kept
+}
+
+/// Where the frame register points before a step, from the function's entry
+/// stack pointer.
+fn frame_at(isa: Isa, regs: &Regs) -> Option<isize> {
+   match regs[usize::from(frame_reg(isa))] {
+      Val::Stack(frame) => Some(frame),
+      _ => None,
+   }
+}
+
+/// The one call, in `steps` (`builder`'s) or a helper only `builder` calls,
+/// adding what a producer called only by `builders` returned with
+/// `child_node`.
 fn name_site(
    ix: &Index<'_>,
    builder: usize,
@@ -213,80 +255,120 @@ fn name_site(
    anchor: usize,
 ) -> Found<HeaderSite> {
    let isa = ix.isa;
-   let child = isa.arg(1).ok_or("no argument registers")?;
-   let ret = isa.ret();
-   // `(at, producer, callers)` when only builders call `producer`.
-   let only_builders = |(at, producer): (usize, usize)| {
+   let (Some(node), Some(child)) = (isa.arg(0), isa.arg(1)) else {
+      return Err("no argument registers".to_owned());
+   };
+   // How many builders call `producer`, when only builders do.
+   let only_builders = |producer: usize| {
       let callers = ix.func(producer).ok()?.flat_callers();
       let only = !callers.is_empty()
          && callers
             .iter()
             .all(|caller| builders.contains(&caller.start));
-      only.then_some((at, producer, callers.len()))
+      only.then_some(callers.len())
    };
+   // `(producer, callers)` for the producer whose result is `child` there.
+   let source = |at: usize| {
+      let (_, producer) = feeder(isa, steps, at, child)?;
+      Some((producer, only_builders(producer)?))
+   };
+   let regs = regs_at(isa, steps);
+   // `(call, producer, callers, frame)`, the frame from `builder`'s entry.
    let mut names = Vec::new();
    for (at, step) in steps.iter().enumerate() {
       if step.op != Op::Call(child_node) {
          continue;
       }
-      let producer = (0..at)
-         .rev()
-         .filter(|&from| flow::calls(&steps[from]))
-         .find_map(|from| {
-            let Op::Call(producer) = steps[from].op else {
-               return None;
-            };
-            let mut fed = false;
-            flow::follow(isa, &steps[from + 1..=at], ret, |step, holds| {
-               if step.at == steps[at].at {
-                  fed = holds(child);
-               }
-            });
-            fed.then_some((at, producer))
-         });
-      if let Some(producer) = producer.and_then(only_builders) {
-         names.push(producer);
+      if let Some((producer, callers)) = source(at) {
+         names.push((*step, producer, callers, frame_at(isa, &regs[at])));
+      }
+   }
+   // From build 2383 each builder hands the name second to a helper only it
+   // calls, which styles it and then adds it.
+   if names.is_empty() {
+      // An x86-64 call pushes the return address below the caller's stack.
+      let pushed = if matches!(isa, Isa::X86_64 { .. }) {
+         8
+      } else {
+         0
+      };
+      for (at, step) in steps.iter().enumerate() {
+         let Op::Call(helper) = step.op else {
+            continue;
+         };
+         let Ok(helper) = ix.func(helper) else {
+            continue;
+         };
+         let callers = helper.flat_callers();
+         if callers.is_empty() || callers.iter().any(|caller| caller.start != builder) {
+            continue;
+         }
+         let Some((producer, users)) = source(at) else {
+            continue;
+         };
+         let inner = helper.flat_steps();
+         let inner_regs = regs_at(isa, &inner);
+         let sp = match regs[at][usize::from(isa.sp())] {
+            Val::Stack(sp) => Some(sp - pushed),
+            _ => None,
+         };
+         for (site, call) in inner.iter().enumerate() {
+            if call.op != Op::Call(child_node) {
+               continue;
+            }
+            let adds_name = carries(isa, &inner, site, child, child)
+               || feeder(isa, &inner, site, child)
+                  .is_some_and(|(from, _)| carries(isa, &inner, from, child, node));
+            if adds_name {
+               let frame = sp
+                  .zip(frame_at(isa, &inner_regs[site]))
+                  .map(|(sp, at)| sp + at);
+               names.push((*call, producer, users, frame));
+            }
+         }
       }
    }
    // The display modes share the name's producer, Win64's third builder aside.
    let most = names
       .iter()
-      .map(|&(_, _, callers)| callers)
+      .map(|&(_, _, callers, _)| callers)
       .max()
       .unwrap_or(0);
-   names.retain(|&(_, _, callers)| callers == most);
-   let (at, producer, _) = one("header name add", &names)?;
+   names.retain(|&(_, _, callers, _)| callers == most);
+   let (call, producer, _, frame) = one("header name add", &names)?;
    if matches!(isa, Isa::X86_64 { .. }) {
-      let hookable = match ix.image.read(steps[at].at, 2) {
-         Some([0xE8, _]) => steps[at].len == 5,
-         Some([0xFF, 0x15]) => steps[at].len == 6,
+      let hookable = match ix.image.read(call.at, 2) {
+         Some([0xE8, _]) => call.len == 5,
+         Some([0xFF, 0x15]) => call.len == 6,
          _ => false,
       };
       if !hookable {
          return Err(format!(
             "the header name call at {:#x} cannot be hooked",
-            steps[at].at
+            call.at
          ));
       }
    }
+   let frame = frame.ok_or("the frame is unknown at the header name call")?;
+   let id = id_at(steps, &regs, anchor)?;
    Ok(HeaderSite {
-      site: steps[at].at,
+      site: call.at,
       builder,
       producer,
-      slot: id_slot(isa, steps, at, anchor)?,
+      slot: usize::try_from(id - frame)
+         .map_err(|_| format!("header message id below the frame ({id:#x})"))?,
    })
 }
 
-/// The message id's offset from the frame at `steps[site]`: the format
-/// argument stored just before the app tag template is loaded holds its
+/// Where the message id sits from the builder's entry stack pointer: the
+/// format argument stored just before the app tag template is loaded holds its
 /// address.
-fn id_slot(isa: Isa, steps: &[Step], site: usize, anchor: usize) -> Found<usize> {
-   let regs = regs_at(isa, steps);
+fn id_at(steps: &[Step], regs: &[Regs], anchor: usize) -> Found<isize> {
    let template = steps
       .iter()
       .position(|step| matches!(step.op, Op::Addr { target, .. } if target == anchor))
       .ok_or("header app tag load not decoded")?;
-   let id = (template.saturating_sub(ID_REACH)..template)
+   (template.saturating_sub(ID_REACH)..template)
       .rev()
       .find_map(|at| {
          let (reg, ..) = steps[at].op.stored_reg()?;
@@ -295,11 +377,7 @@ fn id_slot(isa: Isa, steps: &[Step], site: usize, anchor: usize) -> Found<usize>
             _ => None,
          }
       })
-      .ok_or("header message id slot not found")?;
-   let Val::Stack(frame) = regs[site][usize::from(frame_reg(isa))] else {
-      return Err("the frame is unknown at the header name call".to_owned());
-   };
-   usize::try_from(id - frame).map_err(|_| format!("header message id below the frame ({id:#x})"))
+      .ok_or_else(|| "header message id slot not found".to_owned())
 }
 
 /// Locates [`NodeSvg`]: `svg_new` is called right after the bundled icon's path

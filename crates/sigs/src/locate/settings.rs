@@ -719,10 +719,43 @@ pub fn settings_page_changed(ix: &Index<'_>, page_offset: usize) -> Found<usize>
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OptimisticDelete {
    /// The one other caller of callees only the handler and it call.
-   pub sibling: usize,
+   pub sibling:     usize,
+   pub sibling_ids: DeleteIds,
    /// `Store::delete_message`, which the message menu runs, and its copies
    /// for other message maps, sorted.
-   pub deletes: Vec<usize>,
+   pub deletes:     Vec<usize>,
+   pub deletes_ids: DeleteIds,
+}
+
+/// Where a delete takes the channel and message ids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum DeleteIds {
+   /// `(store, ids: &[&u64; 2], meta)`.
+   Array,
+   /// `(store, keys, key_count, channel: &u64, message: &u64, meta)`, from
+   /// build 2383.
+   Args,
+}
+
+/// [`DeleteIds::Args`] when `func` uses its fourth argument, which the
+/// three-argument form never has.
+fn delete_ids(ix: &Index<'_>, func: &Func<'_>) -> DeleteIds {
+   let Some(channel) = ix.isa.arg(3) else {
+      return DeleteIds::Array;
+   };
+   let mut uses = false;
+   flow::follow(ix.isa, &func.steps(), channel, |step, holds| {
+      uses |= match step.op {
+         Op::Load { base, .. } | Op::Offset { base, .. } => holds(base),
+         Op::Move { src, .. } => holds(src),
+         Op::Store {
+            value: Value::Reg(value),
+            ..
+         } => holds(value),
+         _ => false,
+      };
+   });
+   if uses { DeleteIds::Args } else { DeleteIds::Array }
 }
 
 /// `Store::delete_message` and its sibling, from the `MESSAGE_DELETE` handler.
@@ -730,9 +763,10 @@ pub struct OptimisticDelete {
 /// A sibling shares at least 4 callees with the handler, one of them called
 /// by nothing else. The delete takes the sibling's lock, its first call, and
 /// then removes through the handler's map delete, the shared callee with the
-/// fewest callers beyond two, right after the call the sibling makes before
-/// it. Other siblings exist, and only the store's has such a delete. A copy
-/// makes the same calls but one, its map's removal (every build seen has one).
+/// fewest callers beyond two, some time after the call the sibling makes
+/// right before it (2383 calls more in between). Other siblings exist, and
+/// only the store's has such a delete. A copy makes the same calls but one,
+/// its map's removal (every build seen has one).
 pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<OptimisticDelete> {
    const SHARED: usize = 4;
    // The map deletes have under 10 call sites on every build seen, allocators
@@ -777,17 +811,15 @@ pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<
          .filter_map(|callee| Some((*callee, parents.get(callee)?)))
          .filter(|(_, callers)| callers.len() > 2)
          .min_by_key(|(_, callers)| callers.len())?;
-      let before_remove = |calls: &[usize]| {
-         let until = calls.iter().position(|&callee| callee == remove)?;
-         calls[..until].last().copied()
-      };
-      let last = before_remove(&calls)?;
+      let until = |calls: &[usize]| calls.iter().position(|&callee| callee == remove);
+      let last = *calls[..until(&calls)?].last()?;
       let deletes = callers
          .iter()
          .filter(|func| func.start != handler.start && func.start != sibling.start)
          .filter(|func| {
             let calls = func.calls();
-            calls.first() == Some(&lock) && before_remove(&calls) == Some(last)
+            calls.first() == Some(&lock)
+               && until(&calls).is_some_and(|until| calls[..until].contains(&last))
          })
          .map(|func| func.start)
          .collect::<Vec<_>>();
@@ -833,7 +865,12 @@ pub fn optimistic_delete<'ix>(ix: &'ix Index<'ix>, handler: Func<'ix>) -> Found<
       .collect::<Vec<_>>();
    deletes.sort_unstable();
    deletes.dedup();
-   Ok(OptimisticDelete { sibling, deletes })
+   Ok(OptimisticDelete {
+      sibling,
+      sibling_ids: delete_ids(ix, &ix.func(sibling)?),
+      deletes_ids: delete_ids(ix, &delete),
+      deletes,
+   })
 }
 
 /// [`optimistic_delete`] from the gateway registry's `MESSAGE_DELETE` entry.

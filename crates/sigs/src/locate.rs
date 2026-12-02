@@ -492,6 +492,12 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "dismiss stack",
+      families: DESKTOP,
+      run:      |ix| dismiss_stack::dismiss_stack(ix).map(|found| format!("{found:x?}")),
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "svg builders",
       families: DESKTOP,
       run:      |ix| svg::svg_builders(ix).map(|found| format!("{found:x?}")),
@@ -866,9 +872,11 @@ pub const LOCATORS: &[Locator] = &[
          settings::optimistic_delete_of(ix).map(|found| {
             let deletes = found.deletes.iter().map(|func| format!("{func:#x}"));
             format!(
-               "{} (sibling {:#x})",
+               "{} {:?} (sibling {:#x} {:?})",
                deletes.collect::<Vec<_>>().join(", "),
-               found.sibling
+               found.deletes_ids,
+               found.sibling,
+               found.sibling_ids
             )
          })
       },
@@ -1000,6 +1008,18 @@ pub const LOCATORS: &[Locator] = &[
    },
    #[cfg(desktop_locators)]
    Locator {
+      name:     "favorite poster",
+      families: DESKTOP,
+      run:      |ix| {
+         if !matches!(ix.isa, crate::index::Isa::X86_64 { .. }) {
+            return Ok("x86-64 only".to_owned());
+         }
+         let found = favorite_media::favorite_media(ix)?;
+         Ok(format!("{:x?}", favorite_media::poster(ix, &found)?))
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
       name:     "avatar viewer",
       families: DESKTOP,
       run:      |ix| {
@@ -1057,12 +1077,13 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          let found = channel::channel_sidebar(ix)?;
          Ok(format!(
-            "width {}, column {} (call {:#x}), publish {}, covered {}, rail {:#x}",
+            "width {}, column {} (call {:#x}), publish {}, covered {} (call {:#x}), rail {:#x}",
             hookable(ix, found.width)?,
             hookable(ix, found.column)?,
             found.column_site,
             hookable(ix, found.publish)?,
             hookable(ix, found.covered)?,
+            found.covered_site,
             found.rail
          ))
       },
@@ -1294,7 +1315,9 @@ fn enforced_shape(ix: &Index<'_>, steps: &[Step], this: Reg) -> bool {
 /// On System V, `client_access::enforced`'s start, to return false. On Win64,
 /// the `movzx eax, cl` in the predicate's kind mapping after its call to
 /// `enforced`, to zero; the `cmove eax, esi` after it moves an `esi` zeroed on
-/// entry.
+/// entry. Build 0.1.0.2383 returns the access kind unmapped instead, so there
+/// it is the 3-byte load of that kind, which the same `xor eax, eax; nop`
+/// skips to leave the unenforced answer set before it.
 #[cfg(desktop_locators)]
 pub fn notification_gate(ix: &Index<'_>) -> Found<usize> {
    const ENFORCED: usize = 9;
@@ -1316,11 +1339,14 @@ pub fn notification_gate(ix: &Index<'_>) -> Found<usize> {
    if !win64 {
       return Ok(enforced.start);
    }
-   let maps = enforced
-      .callers()
-      .iter()
-      .flat_map(|caller| kind_maps(&caller.steps()))
-      .collect::<Vec<_>>();
+   let callers = enforced.callers();
+   let steps = callers.iter().map(crate::index::Func::steps).collect::<Vec<_>>();
+   let mut maps = steps.iter().flat_map(|steps| kind_maps(steps)).collect::<Vec<_>>();
+   // Builds before 2383 also hold an unmapped read in another predicate, so
+   // the read counts only where no mapping is left.
+   if maps.is_empty() {
+      maps = steps.iter().flat_map(|steps| kind_reads(steps, enforced.start)).collect();
+   }
    crate::one("notification gate", &maps)
 }
 
@@ -1390,6 +1416,36 @@ fn kind_maps(steps: &[Step]) -> Vec<usize> {
             && matches!(sbb.native, Native::X86(Mnemonic::Sbb))
             && matches!(cmove.native, Native::X86(Mnemonic::Cmove));
          shape.then_some(movzx.at)
+      })
+      .collect()
+}
+
+/// The 3-byte `mov r8, [slot]` of each `call enforced; mov r8, 2; test al, al;
+/// je; ...; call access; mov r8, [slot]` in `steps`: `r8` (callee-saved) holds
+/// 2, the unenforced answer, until the access function's kind replaces it.
+#[cfg(desktop_locators)]
+fn kind_reads(steps: &[Step], enforced: usize) -> Vec<usize> {
+   steps
+      .iter()
+      .enumerate()
+      .filter(|(_, call)| call.op == Op::Call(enforced))
+      .filter_map(|(at, _)| {
+         let after = &steps[at + 1..];
+         let (set, answer) = after.iter().take(3).enumerate().find_map(|(set, step)| {
+            match step.op {
+               Op::Imm { reg, value: 2 } if reg != 0 => Some((set, reg)),
+               _ => None,
+            }
+         })?;
+         let rest = &after[set + 1..];
+         let read = rest.windows(2).position(|pair| {
+            matches!(
+               (pair[0].op, pair[1].op),
+               (Op::Call(_), Op::Load { reg, offset: 0, size: 1, .. }) if reg == answer
+            ) && pair[1].len == 3
+         })? + 1;
+         let kept = rest[..read].iter().all(|step| step.writes & 1 << answer == 0);
+         kept.then_some(rest[read].at)
       })
       .collect()
 }

@@ -175,6 +175,23 @@ pub fn state() -> Option<&'static State> {
    STATE.get()
 }
 
+/// Whether the notice `name` has not been shown for `value` yet.
+///
+/// Records that it now is, so a notice shows once per value (once per
+/// supported Discord build, say). False when nothing can be recorded, so a
+/// notice never repeats on every start.
+#[must_use]
+pub fn first_time(name: &str, value: &str) -> bool {
+   let Some(state) = state() else {
+      return false;
+   };
+   let path = state.home.join(format!("{name}.shown"));
+   if std::fs::read_to_string(&path).is_ok_and(|shown| shown == value) {
+      return false;
+   }
+   atomic_file::replace(&path, value.as_bytes()).is_ok()
+}
+
 /// The platform [`start`] runs on.
 #[must_use]
 pub fn platform() -> Option<&'static dyn Platform> {

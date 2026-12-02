@@ -63,6 +63,9 @@ pub fn check() {
       },
    };
    log::warn!("discord version: running {installed}, supported {supported}");
+   if !phoenix_runtime::first_time("discord-build-notice", &supported) {
+      return;
+   }
    let body = format!("Running {installed}, Sunbird supports {supported}. {advice}");
    // Stays until closed: a five second banner at startup goes unread.
    let notice = Notice {

@@ -175,15 +175,19 @@ fn about(plugin: &phoenix_runtime::PluginInfo) -> String {
 
 /// Edit Code, then Reload while the plugin runs, or Remove while it is off.
 fn page_actions(plugin: &phoenix_runtime::PluginInfo) -> Vec<ModalButton> {
-   let owned = plugin.name.clone();
-   let mut actions = vec![page_button("Edit Code", false, move || {
-      // Edit Code does not touch the GPUI window or app context.
-      run(
-         Action::EditPluginCode(owned.clone()),
-         ptr::null_mut(),
-         ptr::null_mut(),
-      );
-   })];
+   let mut actions = Vec::new();
+   // A wasm plugin has no JS source to edit.
+   if !phoenix_runtime::runs_wasm(&plugin.name) {
+      let owned = plugin.name.clone();
+      actions.push(page_button("Edit Code", false, move || {
+         // Edit Code does not touch the GPUI window or app context.
+         run(
+            Action::EditPluginCode(owned.clone()),
+            ptr::null_mut(),
+            ptr::null_mut(),
+         );
+      }));
+   }
    if plugin.state.is_on() && plugin.installed {
       let owned = plugin.name.clone();
       actions.push(page_button("Reload", false, move || {

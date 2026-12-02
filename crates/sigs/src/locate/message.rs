@@ -43,6 +43,10 @@ pub struct MessageRow {
    pub value:      usize,
    /// `message + message_id` holds the id.
    pub message_id: usize,
+   /// Whether `func` hands back an `AnyElement`, which the runtime may wrap.
+   /// The helper build 2383 inlines into the render builds the row's own
+   /// 0x260-byte element in place instead.
+   pub any_element: bool,
 }
 
 /// The one caller of every helper formatting `message-content-{id}`. One
@@ -81,15 +85,15 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
       }
    }
    let (id, (rc, value)) = row.ok_or("no message-content helper takes the row")?;
-   let func = match common.one("MessageRow::render") {
-      Ok(func) => func.start,
+   let (func, any_element) = match common.one("MessageRow::render") {
+      Ok(func) => (func.start, true),
       // Build 2383 inlines the row's helper into the render, which only its
       // dispatch table reaches.
       Err(err) => {
-         inlined
+         let helper = inlined
             .filter(|helper| helper.callers().is_empty() && takes_row(ix, helper, rc))
-            .ok_or(err)?
-            .start
+            .ok_or(err)?;
+         (helper.start, false)
       },
    };
    Ok(MessageRow {
@@ -98,6 +102,7 @@ pub fn message_row(ix: &Index<'_>) -> Found<MessageRow> {
       rc,
       value,
       message_id: message.ok_or("no message-content helper takes the message")?,
+      any_element,
    })
 }
 

@@ -85,13 +85,40 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
          found.publish,
          publish_detour as *const () as usize,
       )
-      && hook(
-         image,
-         &COVERED,
-         found.covered,
-         covered_detour as *const () as usize,
-      );
+      && hook_covered(image, found.covered, found.covered_site);
    READY.store(hooked, Ordering::Release);
+}
+
+/// Hooks the gate's call in `Workspace::render`, since build 2383 also calls
+/// the gate elsewhere. arm64 has no call-site hooks and hooks the gate, which
+/// its locator checked has no other caller.
+#[cfg(arm64_desktop)]
+fn hook_covered(image: &Image<'static>, covered: usize, _site: usize) -> bool {
+   hook(
+      image,
+      &COVERED,
+      covered,
+      covered_detour as *const () as usize,
+   )
+}
+
+#[cfg(not(arm64_desktop))]
+fn hook_covered(image: &Image<'static>, _covered: usize, site: usize) -> bool {
+   // SAFETY: runs from `prepare` before Discord's threads; the detour takes the
+   // gate's exact arguments and calls it through `COVERED`.
+   match unsafe { image.hook_call(site, &[], covered_detour as *const () as usize) } {
+      Ok(original) => {
+         // SAFETY: the call's original target is the gate, of `CoveredFn`'s
+         // signature.
+         let _ = COVERED.set(unsafe { std::mem::transmute::<usize, CoveredFn>(original) });
+         log::info!("channel sidebar: hooked the handle's gate call @ {site:#x}");
+         true
+      },
+      Err(err) => {
+         log::warn!("channel sidebar: handle gate call @ {site:#x}: {err}");
+         false
+      },
+   }
 }
 
 /// Points `column`'s call of the width getter at [`column_width_detour`].

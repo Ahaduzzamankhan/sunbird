@@ -60,19 +60,24 @@ pub struct TextFields {
 
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct FieldLayout {
-   pub text_input_size:   usize,
-   pub text_input_entity: usize,
-   pub text_area_size:    usize,
-   pub text_area_entity:  usize,
+   pub text_input_size:        usize,
+   pub text_input_entity:      usize,
+   pub text_area_size:         usize,
+   pub text_area_entity:       usize,
    /// `TextArea`'s `min_rows: Option<u8>`, `max_rows` 2 bytes on.
-   pub text_area_rows:    Option<usize>,
-   /// The two placeholder `Option<SharedString>`s in `FieldState`.
-   pub placeholders:      [usize; 2],
-   pub pending_value:     usize,
+   pub text_area_rows:         Option<usize>,
+   /// The two placeholder `Option<SharedString>`s in `FieldState`, which
+   /// build 2383 dropped.
+   pub placeholders:           Option<[usize; 2]>,
+   /// The placeholder `Option<SharedString>` in `TextInput`.
+   pub text_input_placeholder: Option<usize>,
+   /// The placeholder `Option<SharedString>` in `TextArea`.
+   pub text_area_placeholder:  Option<usize>,
+   pub pending_value:          usize,
    /// `App`'s `EntityMap`.
-   pub app_entities:      usize,
+   pub app_entities:           usize,
    /// The `Weak` inside a `WeakEntity`, what `weak_drop` takes a pointer to.
-   pub weak_ptr:          usize,
+   pub weak_ptr:               usize,
 }
 
 #[derive(Clone, Copy)]
@@ -115,18 +120,18 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
    let (app_entities, entity_map_get) =
       entity_map_call(ix, text_get).ok_or("App entity map offset not found in text_get")?;
    let set_value = pick_set_value(ix, &rich, text_get, entity_map_get)?;
-   let placeholders = slots
-      .into_iter()
-      .filter(|&slot| slot != set_value.pending_value)
-      .collect::<Vec<_>>();
-   let [first, second] = placeholders[..] else {
-      return Err("FieldState::new slots do not hold pending_value and two others".to_owned());
-   };
 
    let (text_input_into_any, text_input_size) =
       into_any(ix, b"mana_html::hosted::text_input::TextInput")?;
    let (text_area_into_any, text_area_size) =
       into_any(ix, b"mana_html::hosted::text_area::TextArea")?;
+   let text_input_placeholder = placeholder_slot(ix, text_input_size);
+   let text_area_placeholder = placeholder_slot(ix, text_area_size);
+   let (placeholders, [text_input_placeholder, text_area_placeholder]) =
+      field_placeholders(slots, set_value.pending_value, [
+         text_input_placeholder,
+         text_area_placeholder,
+      ])?;
    let hosted = hosted_news(ix, single.entity_clone);
    let hosted_new = |size: usize, name: &str| {
       let mut hits = hosted
@@ -191,7 +196,9 @@ pub fn text_fields(ix: &Index<'_>) -> Found<TextFields> {
          text_area_size,
          text_area_entity,
          text_area_rows: (rows.len() == 1).then(|| rows[0]),
-         placeholders: [first, second],
+         placeholders,
+         text_input_placeholder,
+         text_area_placeholder,
          pending_value: set_value.pending_value,
          app_entities,
          weak_ptr: single.weak_ptr,
@@ -707,6 +714,117 @@ fn into_any(ix: &Index<'_>, type_name: &[u8]) -> Found<(usize, usize)> {
       ));
    }
    Ok((func, size))
+}
+
+/// `FieldState`'s two placeholder slots, or else `TextInput`'s and `TextArea`'s.
+type Placeholders = (Option<[usize; 2]>, [Option<usize>; 2]);
+
+/// `FieldState`'s two placeholder slots besides `pending_value` among the
+/// `slots` `FieldState::new` clears.
+///
+/// Build 2383 moved them onto the hosted elements (`TextInput`'s and
+/// `TextArea`'s in `elements`), so `FieldState::new` clears `pending_value`
+/// alone and `slots` are a callee's. One of the two places must hold them,
+/// and builds that still keep them in `FieldState` get only those, as before.
+fn field_placeholders(
+   slots: [usize; 3],
+   pending_value: usize,
+   elements: [Option<usize>; 2],
+) -> Found<Placeholders> {
+   let field = match slots
+      .into_iter()
+      .filter(|&slot| slot != pending_value)
+      .collect::<Vec<_>>()[..]
+   {
+      [first, second] if slots.contains(&pending_value) => Some([first, second]),
+      _ => None,
+   };
+   if field.is_none() && elements.contains(&None) {
+      return Err(format!(
+         "no placeholder slots: FieldState::new clears {slots:x?} besides pending_value \
+          {pending_value:#x}, TextInput and TextArea {elements:x?}"
+      ));
+   }
+   Ok((field, if field.is_some() { [None; 2] } else { elements }))
+}
+
+/// The `Option<SharedString>` a hosted element of `size` bytes shows while
+/// empty.
+///
+/// It is the slot of the builder Discord most often hands a translated
+/// `*_PLACEHOLDER` key. A builder is a small function that drops the old value
+/// at `self + slot` and copies the `size`-byte element out (label, description
+/// and error builders look the same and take other keys).
+fn placeholder_slot(ix: &Index<'_>, size: usize) -> Option<usize> {
+   const KEY: &[u8] = b"_PLACEHOLDER";
+   // The translate call, then the builder taking its result.
+   const CALLS: usize = 3;
+   const BUILDER: usize = 0x100;
+   const SHARED_STRING: usize = 0x18;
+   let sp = ix.isa.sp();
+   let mut builders = HashMap::<usize, Option<usize>>::new();
+   let mut builder_slot = |func: usize| -> Option<usize> {
+      *builders.entry(func).or_insert_with(|| {
+         let func = ix.func(func).ok().filter(|func| func.size() <= BUILDER)?;
+         let steps = func.steps();
+         let copies = steps
+            .iter()
+            .any(|step| matches!(step.op, Op::Imm { value, .. } if value == size as u64));
+         let mut slots = steps
+            .iter()
+            .filter_map(|step| {
+               match step.op {
+                  Op::Offset { base, offset, .. } if base != sp => {
+                     usize::try_from(offset)
+                        .ok()
+                        .filter(|&slot| slot > 0 && slot + SHARED_STRING <= size)
+                  },
+                  _ => None,
+               }
+            })
+            .collect::<Vec<_>>();
+         slots.sort_unstable();
+         slots.dedup();
+         match slots[..] {
+            [slot] if copies => Some(slot),
+            _ => None,
+         }
+      })
+   };
+   let mut votes = HashMap::<usize, usize>::new();
+   let mut seen = HashSet::new();
+   for hit in ix.text(KEY) {
+      // The key is the closest loaded literal, as in `Index::literal`.
+      let loads = ix.loads_of(hit.saturating_sub(0x100)..hit + 1);
+      let Some(key) = loads.iter().map(|&(_, target)| target).max() else {
+         continue;
+      };
+      for &(site, _) in loads.iter().filter(|&&(_, target)| target == key) {
+         let Some(func) = ix.function(site) else {
+            continue;
+         };
+         let steps = func.steps();
+         let Some(at) = steps.iter().position(|step| step.at == site) else {
+            continue;
+         };
+         let found = steps[at..]
+            .iter()
+            .filter_map(|step| callee(step).map(|target| (step.at, target)))
+            .take(CALLS)
+            .find_map(|(call, target)| Some((call, builder_slot(target)?)));
+         if let Some((call, slot)) = found
+            && seen.insert(call)
+         {
+            *votes.entry(slot).or_default() += 1;
+         }
+      }
+   }
+   clear_winner(
+      "placeholder slot",
+      votes.into_iter().map(|(slot, count)| (count, slot)),
+      2,
+   )
+   .ok()
 }
 
 /// `(func, entity, extent)` for each small function that opens by cloning an

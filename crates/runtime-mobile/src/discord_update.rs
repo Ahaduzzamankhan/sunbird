@@ -261,7 +261,15 @@ pub fn check() {
       Ok(Some(build)) => {
          log::info!("discord update: {} is ready", build.version_code);
          let name = build.version_name.clone();
+         let first = phoenix_runtime::first_time(
+            "discord-build-notice",
+            &build.version_code.to_string(),
+         );
          set(State::Available(build));
+         // The Updater page keeps offering it after the banner's one showing.
+         if !first {
+            return;
+         }
          // A banner replaces the one showing, so this waits its turn.
          for _ in 0..60 {
             if !crate::patches::banners::busy() {
@@ -274,7 +282,8 @@ pub fn check() {
             Some(format!("{name}, checked for Sunbird. Tap to update")),
             Some("res://ic_mana_puzzle_piece_retry".to_owned()),
             Some(crate::ACCENT),
-            8000,
+            // Stays until tapped, since it shows once per build.
+            0,
             crate::patches::banners::BannerAction::OpenDiscordUpdate,
          );
       },

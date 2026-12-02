@@ -52,7 +52,7 @@ pub struct FavoriteMedia {
    pub gif:                 GifLayout,
    pub video:               VideoStar,
    /// `None` where the poster's video builder takes a shape the locator does
-   /// not know, as on build 2383, leaving the other stars on.
+   /// not know, leaving the other stars on.
    pub poster:              Option<PosterStar>,
 }
 
@@ -669,6 +669,11 @@ pub struct PosterStar {
    pub context_size:  usize,
 }
 
+/// [`FavoriteMedia::poster`] with why it is `None`, for `sigscan check`.
+pub fn poster(ix: &Index<'_>, found: &FavoriteMedia) -> Found<PosterStar> {
+   poster_star(ix, Abi::of(ix.isa)?, found.render, &found.video)
+}
+
 fn poster_star(ix: &Index<'_>, abi: Abi, render: usize, video: &VideoStar) -> Found<PosterStar> {
    let body = Body::at(ix, abi, render).ok_or("attachment renderer is unreadable")?;
    let flow = body.flow(ix);
@@ -869,9 +874,11 @@ fn node_new(ix: &Index<'_>, abi: Abi, body: &Body) -> Found<usize> {
    crate::one("node constructor", &found)
 }
 
-/// Whether the function at `func`, past a leading `jmp`, makes its first
-/// call before touching an argument register and tests the returned pointer.
+/// Whether the function at `func`, past leading `jmp`s (build 2383 chains two
+/// thunks), makes its first call before touching an argument register and
+/// tests the returned pointer.
 fn takes_nothing(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
+   const THUNKS: usize = 4;
    let decode_at = |at: usize| {
       ix.image.read(at, 96).map(|bytes| {
          Decoder::with_ip(64, bytes, at as u64, DecoderOptions::NONE)
@@ -883,10 +890,13 @@ fn takes_nothing(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
    let Some(mut code) = decode_at(func) else {
       return false;
    };
-   if let Some(jmp) = code
-      .first()
-      .filter(|i| i.mnemonic() == Mnemonic::Jmp && i.op0_kind() == OpKind::NearBranch64)
-   {
+   for _ in 0..THUNKS {
+      let Some(jmp) = code
+         .first()
+         .filter(|i| i.mnemonic() == Mnemonic::Jmp && i.op0_kind() == OpKind::NearBranch64)
+      else {
+         break;
+      };
       let Some(body) = at_usize(jmp.near_branch_target()).ok().and_then(decode_at) else {
          return false;
       };
@@ -912,13 +922,17 @@ fn takes_nothing(ix: &Index<'_>, abi: Abi, func: usize) -> bool {
 
 /// The builder's first call cloning one of its arguments into a frame slot,
 /// `clone(&mut slot, arg)`, whose slot it later copies whole with `rep
-/// movsb`.
+/// movsb`. Build 2383 passes the context on the stack, takes it as an
+/// `Option<&Context>` (null for the no-accessory tag) and clones that, so its
+/// clone writes the tag for null and otherwise clones the context the same
+/// way.
 fn context_clone(flow: &Flow) -> Found<(usize, usize)> {
    flow
       .calls
       .iter()
       .find_map(|call| {
-         let (Some(Val::Frame(slot)), Some(Val::Arg(_))) = (call.int(0), call.int(1)) else {
+         let (Some(Val::Frame(slot)), Some(Val::Arg(_) | Val::Ret(_))) = (call.int(0), call.int(1))
+         else {
             return None;
          };
          let size = flow.copies.iter().find_map(|copy| {
