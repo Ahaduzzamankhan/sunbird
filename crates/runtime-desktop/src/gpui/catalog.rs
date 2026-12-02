@@ -125,11 +125,17 @@ fn item_card(b: &Builder, item: &Listed, installed: bool) -> RawDiv {
    }
 
    let mut text = b.v_stack(6.0);
-   if let Some(title) = b.text_line_weighted(&item.name, b.theme.text, 15.0, Some(600.0)) {
-      text = b.push_div(text, title);
-   }
-   if let Some(line) = b.text_line(&desc, b.theme.muted, 13.0) {
-      text = b.push_div(text, line);
+   // The styled lines need optional symbols; a build without them still names
+   // the plugin and shows what it is through the required text block.
+   match (
+      b.text_line_weighted(&item.name, b.theme.text, 15.0, Some(600.0)),
+      b.text_line(&desc, b.theme.muted, 13.0),
+   ) {
+      (Some(title), Some(line)) => {
+         text = b.push_div(text, title);
+         text = b.push_div(text, line);
+      },
+      _ => text = b.push_div(text, b.text_block(&item.name, &desc)),
    }
    let mut tags = b.h_row(6.0, false);
    if let Some(badge) = b.compat_badge(DesktopCompat::of(&item.name)) {

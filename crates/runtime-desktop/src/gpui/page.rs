@@ -189,7 +189,7 @@ fn tabs(b: &Builder, ui: &UiState) -> RawDiv {
 /// What the last action reported, until it expires or is dismissed.
 fn toast(b: &Builder, ui: &UiState) -> Option<RawDiv> {
    let (message, until) = ui.toast.as_ref()?;
-   if *until <= now_ms() {
+   if super::toast_expired(*until, now_ms()) {
       return None;
    }
    let mut bar = b.card(6.0, 12.0, 8.0, 0.30);
@@ -197,9 +197,25 @@ fn toast(b: &Builder, ui: &UiState) -> Option<RawDiv> {
       s.solid_background(Theme::alpha(b.theme.accent, 0.12));
    });
    let mut row = b.h_row(8.0, true);
-   row = b.push_div(row, b.text_line(message, b.theme.text, 13.0)?);
-   if let Some(close) = b.icon_button(CLOSE_SVG, "\u{00d7}", Action::DismissToast) {
-      row = b.push_div(row, close);
+   // The styled line needs optional symbols; a build without them still shows
+   // the message through the required text block.
+   match b.text_line(message, b.theme.text, 13.0) {
+      Some(line) => row = b.push_div(row, line),
+      None => row = b.push_div(row, b.text_block(message, "")),
+   }
+   match b.icon_button(CLOSE_SVG, "\u{00d7}", Action::DismissToast) {
+      Some(close) => row = b.push_div(row, close),
+      None => {
+         // A native button still dismisses when icons cannot render.
+         row = b.push_button(
+            row,
+            "sunbird-toast-dismiss",
+            "Dismiss",
+            BtnVariant::Secondary,
+            BtnSize::Small,
+            Action::DismissToast,
+         );
+      },
    }
    Some(b.push_div(bar, row))
 }

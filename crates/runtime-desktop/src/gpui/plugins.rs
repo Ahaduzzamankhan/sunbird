@@ -171,14 +171,23 @@ fn card(b: &Builder, plugin: &PluginInfo, selected: bool) -> RawDiv {
    }
 
    let mut text = b.v_stack(6.0);
-   if let Some(title) = b.text_line_weighted(&plugin.name, b.theme.text, 15.0, Some(600.0)) {
+   // The styled lines need optional symbols; a build without them still names
+   // the plugin and shows its description through the required text block.
+   if let (Some(title), Some(line)) = (
+      b.text_line_weighted(&plugin.name, b.theme.text, 15.0, Some(600.0)),
+      b.text_line(&desc, b.theme.muted, 13.0),
+   ) {
       text = b.push_div(
          text,
          b.clickable(title, Action::SelectPlugin(Some(plugin.name.clone()))),
       );
-   }
-   if let Some(line) = b.text_line(&desc, b.theme.muted, 13.0) {
       text = b.push_div(text, line);
+   } else {
+      let block = b.text_block(&plugin.name, &desc);
+      text = b.push_div(
+         text,
+         b.clickable(block, Action::SelectPlugin(Some(plugin.name.clone()))),
+      );
    }
    let mut tags = Vec::new();
    if let Some(badge) = b.compat_badge(DesktopCompat::of(&plugin.name)) {
@@ -287,16 +296,20 @@ fn details(b: &Builder, plugin: &PluginInfo) -> RawDiv {
    panel = b.push_div(panel, b.divider());
 
    let mut actions = b.v_stack(8.0);
-   if !plugin.settings.is_empty() {
-      actions = b.push_button(
-         actions,
-         "sunbird-details-settings",
-         "Plugin Settings",
-         BtnVariant::Primary,
-         BtnSize::Small,
-         Action::OpenPlugin(plugin.name.clone()),
-      );
-   }
+   // The modal carries the full error even when the plugin has no settings.
+   let (label, id) = if plugin.settings.is_empty() {
+      ("Details", "sunbird-details-open")
+   } else {
+      ("Plugin Settings", "sunbird-details-settings")
+   };
+   actions = b.push_button(
+      actions,
+      id,
+      label,
+      BtnVariant::Primary,
+      BtnSize::Small,
+      Action::OpenPlugin(plugin.name.clone()),
+   );
    if plugin.state.is_on() && plugin.installed {
       actions = b.push_button(
          actions,

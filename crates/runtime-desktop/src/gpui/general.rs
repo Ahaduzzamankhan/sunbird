@@ -57,19 +57,7 @@ fn developer_card(b: &Builder) -> RawDiv {
          Action::OpenDevTools,
       ),
    );
-   dev_card = b.push_div(dev_card, b.divider());
-   b.push_div(
-      dev_card,
-      b.action_row(
-         "sunbird-reload-all",
-         "Reload All Plugins",
-         "Re-evaluate every currently enabled plugin without restarting Discord.",
-         "Reload All",
-         BtnVariant::Secondary,
-         BtnSize::Medium,
-         Action::ReloadAll,
-      ),
-   )
+   dev_card
 }
 
 /// How the launcher starts Sunbird (`launcher.conf`), and what failed to hook.

@@ -20,6 +20,7 @@ use std::{
       Mutex,
       OnceLock,
       PoisonError,
+      mpsc,
    },
 };
 
@@ -429,37 +430,170 @@ impl Default for UiState {
 
 static UI_STATE: LazyLock<Mutex<UiState>> = LazyLock::new(|| Mutex::new(UiState::default()));
 
-/// The plugins safe mode turned off, while it is on.
+/// The plugins safe mode turned off, while it is on. Persisted so a restart
+/// keeps the indicator and a way back to the same set.
 static SAFE_MODE: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// Set once the saved list has been read, retried until Sunbird's home exists.
+static SAFE_MODE_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How long a toast stays up, in milliseconds.
 const TOAST_MS: u64 = 4000;
 
-/// Whether safe mode is holding every plugin off.
-fn safe_mode_on() -> bool {
-   SAFE_MODE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .is_some()
+/// Where safe mode's restore list lives, beside `launcher.conf`.
+fn safe_mode_path() -> Option<std::path::PathBuf> {
+   phoenix_runtime::state().map(|state| state.home.join("safe-mode.json"))
 }
 
-/// Shows `message` above the tabs, and asks for the frame that takes it down.
+/// The restore list a previous run left, if it can be read.
+fn load_safe_mode() -> Option<Vec<String>> {
+   let path = safe_mode_path()?;
+   let text = match std::fs::read_to_string(path) {
+      Ok(text) => text,
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+      Err(err) => {
+         log::warn!("safe-mode.json could not be read: {err}");
+         return None;
+      },
+   };
+   match serde_json::from_str(&text) {
+      Ok(names) => Some(names),
+      Err(err) => {
+         log::warn!("safe-mode.json could not be parsed: {err}");
+         None
+      },
+   }
+}
+
+/// Writes the restore list before any plugin is turned off, through a rename
+/// so a crash cannot leave half a file behind.
+fn save_safe_mode(names: &[String]) -> std::io::Result<()> {
+   let Some(path) = safe_mode_path() else {
+      return Err(std::io::Error::other("Sunbird's home directory is not set"));
+   };
+   let text = serde_json::to_string(names).map_err(std::io::Error::other)?;
+   let staging = path.with_extension("json.tmp");
+   std::fs::write(&staging, text)?;
+   std::fs::rename(staging, path)
+}
+
+/// Drops the file a later run would load, once the restore list is no longer
+/// wanted.
+fn remove_safe_mode_file() {
+   let Some(path) = safe_mode_path() else {
+      return;
+   };
+   match std::fs::remove_file(&path) {
+      Ok(()) => {},
+      Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+      Err(err) => log::warn!("safe-mode.json could not be removed: {err}"),
+   }
+}
+
+/// The in-memory restore list, reading what a previous run saved first.
+fn safe_mode_lock() -> std::sync::MutexGuard<'static, Option<Vec<String>>> {
+   let mut guard = SAFE_MODE.lock().unwrap_or_else(PoisonError::into_inner);
+   if !SAFE_MODE_LOADED.load(std::sync::atomic::Ordering::Acquire) && safe_mode_path().is_some() {
+      *guard = load_safe_mode();
+      SAFE_MODE_LOADED.store(true, std::sync::atomic::Ordering::Release);
+   }
+   guard
+}
+
+/// Takes the in-memory restore list, leaving the file for a later step.
+fn take_safe_mode() -> Option<Vec<String>> {
+   safe_mode_lock().take()
+}
+
+/// Whether safe mode is holding every plugin off.
+fn safe_mode_on() -> bool {
+   safe_mode_lock().is_some()
+}
+
+/// Shows `message` above the tabs and wakes the one thread that takes it down.
 fn show_toast(message: String) {
    let until = now_ms().saturating_add(TOAST_MS);
    UI_STATE
       .lock()
       .unwrap_or_else(PoisonError::into_inner)
       .toast = Some((message, until));
+   let _ = TOAST_WAKE.send(());
    crate::modal::force_redraw();
-   std::thread::spawn(|| {
-      std::thread::sleep(std::time::Duration::from_millis(TOAST_MS + 50));
-      crate::modal::force_redraw();
-   });
 }
 
-/// Turns every plugin on or off, leaving safe mode first so restoring the old
-/// set cannot undo the change.
+/// Takes the current toast down early.
+fn dismiss_toast() {
+   UI_STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .toast = None;
+   let _ = TOAST_WAKE.send(());
+   crate::modal::force_redraw();
+}
+
+/// Whether a toast due at `until` should already be hidden at `now`.
+const fn toast_expired(until: u64, now: u64) -> bool {
+   until <= now
+}
+
+/// The deadline of the toast on screen.
+fn toast_deadline() -> Option<u64> {
+   UI_STATE
+      .lock()
+      .unwrap_or_else(PoisonError::into_inner)
+      .toast
+      .as_ref()
+      .map(|(_, until)| *until)
+}
+
+/// Hides the toast due at `until`, unless another replaced it first.
+fn expire_toast(until: u64) {
+   let mut ui = UI_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   let expired = ui.toast.as_ref().is_some_and(|(_, shown)| *shown == until);
+   if expired {
+      ui.toast = None;
+   }
+   drop(ui);
+   if expired {
+      crate::modal::force_redraw();
+   }
+}
+
+/// Wakes the toast worker; created on the first toast and shared after that.
+static TOAST_WAKE: LazyLock<mpsc::Sender<()>> = LazyLock::new(|| {
+   let (wake, waits) = mpsc::channel();
+   std::thread::spawn(move || toast_worker(&waits));
+   wake
+});
+
+/// Sleeps until the current toast expires, then asks for the frame that hides
+/// it. A new toast or a dismissal wakes it to re-read the deadline.
+fn toast_worker(waits: &mpsc::Receiver<()>) {
+   loop {
+      let Some(until) = toast_deadline() else {
+         if waits.recv().is_err() {
+            return;
+         }
+         continue;
+      };
+      let now = now_ms();
+      if toast_expired(until, now) {
+         expire_toast(until);
+         continue;
+      }
+      let wait = std::time::Duration::from_millis(until - now);
+      match waits.recv_timeout(wait) {
+         Err(mpsc::RecvTimeoutError::Disconnected) => return,
+         Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {},
+      }
+   }
+}
+
+/// Turns every plugin on or off as an explicit choice, so safe mode must not
+/// restore its old set over it.
 fn set_all_plugins(on: bool) {
+   take_safe_mode();
+   remove_safe_mode_file();
    let changed: Vec<String> = phoenix_runtime::plugins()
       .into_iter()
       .filter(|plugin| plugin.state.is_on() != on)
@@ -468,39 +602,56 @@ fn set_all_plugins(on: bool) {
    for name in &changed {
       phoenix_runtime::set_enabled(name, on);
    }
-   if on {
-      SAFE_MODE
-         .lock()
-         .unwrap_or_else(PoisonError::into_inner)
-         .take();
-   }
    let verb = if on { "on" } else { "off" };
    show_toast(format!("Turned {verb} {} plugin(s)", changed.len()));
 }
 
 /// Holds every plugin off, remembering which were on, or restores them.
 fn toggle_safe_mode() {
-   let previous = SAFE_MODE
-      .lock()
-      .unwrap_or_else(PoisonError::into_inner)
-      .take();
-   let Some(names) = previous else {
-      let names: Vec<String> = phoenix_runtime::plugins()
-         .into_iter()
-         .filter(|plugin| plugin.state.is_on())
-         .map(|plugin| plugin.name)
-         .collect();
+   if let Some(names) = take_safe_mode() {
       for name in &names {
-         phoenix_runtime::set_enabled(name, false);
+         phoenix_runtime::set_enabled(name, true);
       }
-      *SAFE_MODE.lock().unwrap_or_else(PoisonError::into_inner) = Some(names.clone());
-      show_toast(format!("Safe mode on: {} plugin(s) off", names.len()));
+      remove_safe_mode_file();
+      show_toast(format!("Safe mode off: {} plugin(s) back on", names.len()));
       return;
-   };
-   for name in &names {
-      phoenix_runtime::set_enabled(name, true);
    }
-   show_toast(format!("Safe mode off: {} plugin(s) back on", names.len()));
+   let names: Vec<String> = phoenix_runtime::plugins()
+      .into_iter()
+      .filter(|plugin| plugin.state.is_on())
+      .map(|plugin| plugin.name)
+      .collect();
+   // The list has to survive a crash mid-way, or the plugins it names stay off
+   // with no page left that can turn them back on.
+   if let Err(err) = save_safe_mode(&names) {
+      log::warn!("safe mode could not be saved: {err}");
+      show_toast(format!("Safe mode could not start: {err}"));
+      return;
+   }
+   *safe_mode_lock() = Some(names.clone());
+   for name in &names {
+      phoenix_runtime::set_enabled(name, false);
+   }
+   show_toast(format!("Safe mode on: {} plugin(s) off", names.len()));
+}
+
+/// Reports that safe mode stopped `action`, which is only possible after
+/// leaving it.
+fn blocked_by_safe_mode(action: &str) -> bool {
+   if !safe_mode_on() {
+      return false;
+   }
+   show_toast(format!("Leave Safe Mode to {action}"));
+   true
+}
+
+/// What a bulk reload reports: how many plugins are on and how many failed.
+fn reload_toast(on: usize, failed: usize) -> String {
+   if failed == 0 {
+      format!("Reloaded {on} plugin(s)")
+   } else {
+      format!("Reloaded {on} plugin(s), {failed} failed")
+   }
 }
 
 #[derive(Clone)]
@@ -575,7 +726,15 @@ unsafe fn switch_callback(
             // Discord's UI thread.
             std::thread::spawn(crate::config::save_or_report);
          },
-         Action::TogglePlugin(name) => phoenix_runtime::set_enabled(&name, on),
+         Action::TogglePlugin(name) => {
+            if on && blocked_by_safe_mode("turn plugins on") {
+               // Safe mode holds plugins off; re-reading the state puts the
+               // switch back.
+               crate::modal::force_redraw();
+            } else {
+               phoenix_runtime::set_enabled(&name, on);
+            }
+         },
          _ => {},
       }
    });
@@ -650,26 +809,32 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             crate::modal::force_redraw();
          },
          Action::ReloadAll => {
-            let enabled = phoenix_runtime::plugins()
-               .iter()
-               .filter(|plugin| plugin.state.is_on())
-               .count();
             phoenix_runtime::reload_all();
-            show_toast(format!("Reloaded {enabled} plugin(s)"));
+            let plugins = phoenix_runtime::plugins();
+            let on = plugins.iter().filter(|plugin| plugin.state.is_on()).count();
+            let failed = plugins
+               .iter()
+               .filter(|plugin| plugin.state.error().is_some())
+               .count();
+            show_toast(reload_toast(on, failed));
          },
          Action::ReloadPlugin(name) => {
             phoenix_runtime::reload(&name);
-            show_toast(format!("Reloaded {name}"));
+            let failure = phoenix_runtime::plugins()
+               .into_iter()
+               .find(|plugin| plugin.name == name)
+               .and_then(|plugin| plugin.state.error().map(str::to_owned));
+            match failure {
+               Some(err) => {
+                  let first = err.lines().next().unwrap_or("unknown error");
+                  show_toast(format!("{name} failed: {first}"));
+               },
+               None => show_toast(format!("Reloaded {name}")),
+            }
          },
          Action::SetAllPlugins(on) => set_all_plugins(on),
          Action::ToggleSafeMode => toggle_safe_mode(),
-         Action::DismissToast => {
-            UI_STATE
-               .lock()
-               .unwrap_or_else(PoisonError::into_inner)
-               .toast = None;
-            crate::modal::force_redraw();
-         },
+         Action::DismissToast => dismiss_toast(),
          Action::OpenDevTools => phoenix_ui_desktop::open_devtools(),
          Action::JoinServer => {
             if let Err(err) = phoenix_ui_desktop::open_url(general::SERVER_INVITE) {
@@ -687,9 +852,15 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             crate::modal::open_code_editor(name, source);
          },
          Action::OpenInstallUrl => {
+            if blocked_by_safe_mode("install plugins") {
+               return;
+            }
             crate::modal::open_install_url();
          },
          Action::InstallFromFile => {
+            if blocked_by_safe_mode("install plugins") {
+               return;
+            }
             std::thread::spawn(|| {
                let Some((file_name, bytes)) = phoenix_ui_desktop::pick_js_file() else {
                   return;
@@ -713,6 +884,9 @@ fn run(action: Action, window: *mut c_void, app: *mut c_void) {
             }
          },
          Action::InstallCatalog(name) => {
+            if blocked_by_safe_mode("install plugins") {
+               return;
+            }
             std::thread::spawn(move || {
                match update::install_listed(&name) {
                   Ok(installed) => {
@@ -2408,7 +2582,11 @@ fn matches_query(name: &str, description: Option<&str>, query: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-   use super::matches_query;
+   use super::{
+      matches_query,
+      reload_toast,
+      toast_expired,
+   };
 
    #[test]
    fn search_ignores_case_and_surrounding_space() {
@@ -2422,5 +2600,19 @@ mod tests {
    fn an_empty_search_matches_everything() {
       assert!(matches_query("AutoReply", None, ""));
       assert!(matches_query("AutoReply", None, "   "));
+   }
+
+   #[test]
+   fn a_toast_is_hidden_once_its_deadline_passes() {
+      assert!(!toast_expired(100, 99));
+      assert!(toast_expired(100, 100));
+      assert!(toast_expired(100, 101));
+   }
+
+   #[test]
+   fn a_reload_names_how_many_ran_and_how_many_failed() {
+      assert_eq!(reload_toast(3, 0), "Reloaded 3 plugin(s)");
+      assert_eq!(reload_toast(0, 0), "Reloaded 0 plugin(s)");
+      assert_eq!(reload_toast(2, 1), "Reloaded 2 plugin(s), 1 failed");
    }
 }
