@@ -86,9 +86,10 @@ jobs:
             target/dev-fast/phoenix.dll
             target/dev-fast/phoenix-inject.exe
           if-no-files-found: error
-      - name: Release build
-        if: github.event_name == 'merge_group'
-        run: cargo +stable-x86_64-pc-windows-msvc build --locked --release -p phoenix-loader -p phoenix-inject
+
+  artifacts:
+    name: Release Artifacts
+    uses: ./.github/workflows/artifacts.yml # zizmor: ignore[self-repository]
 
   windows-clippy:
     name: Windows Clippy
@@ -139,6 +140,7 @@ jobs:
       - checks
       - ios
       - windows
+      - artifacts
       - windows-clippy
       - wit
       - actions

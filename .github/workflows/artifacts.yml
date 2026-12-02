@@ -1,0 +1,57 @@
+name: artifacts
+# Builds the release loaders and launchers for every desktop platform and
+# uploads them as `desktop-<os>-<arch>` artifacts. CI calls this on every pull
+# request, and the site calls it to collect what it deploys, so both build from
+# one matrix.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            toolchain: stable-x86_64-pc-windows-msvc
+            files: |
+              target/release/phoenix.dll
+              target/release/phoenix-inject.exe
+          - os: ubuntu-22.04
+            toolchain: stable
+            files: target/release/libphoenix.so
+          - os: ubuntu-22.04-arm
+            toolchain: stable
+            files: target/release/libphoenix.so
+          - os: macos-15
+            toolchain: stable
+            files: target/release/libphoenix.dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install ${{ matrix.toolchain }} --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: desktop-${{ matrix.os }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Ubuntu 22.04 links the Linux loaders against an older glibc than
+      # Discord's AppImage needs, so they load anywhere Discord runs, and its
+      # arm64 runner builds the arm64 one natively. macOS Phoenix is arm64
+      # only, which macos-15 builds natively.
+      - env:
+          RUSTFLAGS: ${{ runner.os == 'Windows' && '-C target-feature=+crt-static' || '' }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ runner.os == 'macOS' && '13.0' || '' }}
+        run: cargo +${{ matrix.toolchain }} build --locked --release -p phoenix-loader ${{ runner.os == 'Windows' && '-p phoenix-inject' || '' }}
+      # The linker's signature loads, but AMFI logs a complaint about it.
+      - if: runner.os == 'macOS'
+        run: codesign --force --sign - target/release/libphoenix.dylib
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error
