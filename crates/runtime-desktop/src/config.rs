@@ -212,6 +212,7 @@ fn save() -> Result<(), String> {
                .unwrap_or_default();
             config = overlay(LauncherConfig::parse(&text), failed, latest);
             *guard = Some(config);
+            drop(guard);
             *FAILED_BASE.lock().unwrap_or_else(PoisonError::into_inner) = None;
             UNREADABLE.store(false, std::sync::atomic::Ordering::Relaxed);
          },
