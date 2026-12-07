@@ -275,8 +275,18 @@ unsafe fn relaunch_suffix(command: *const u16, app: *const u16) -> Option<Vec<Os
             .zip(RELAUNCH_FLAG)
             .all(|(&unit, &byte)| unit == u16::from(byte))
    })?;
+   let after = &tokens[flag + 1..];
+   let after = match after.first() {
+      Some(pid)
+         if !pid.is_empty()
+            && pid.iter().all(|unit| (48..=57).contains(unit)) =>
+      {
+         &after[1..]
+      },
+      _ => after,
+   };
    Some(
-      tokens[flag + 1..]
+      after
          .iter()
          .map(|token| OsString::from_wide(token))
          .collect(),

@@ -204,12 +204,14 @@ fn save() -> Result<(), String> {
    if UNREADABLE.load(std::sync::atomic::Ordering::Relaxed) {
       match std::fs::read_to_string(&path) {
          Ok(text) => {
+            let mut guard = CURRENT.lock().unwrap_or_else(PoisonError::into_inner);
+            let latest = *guard.get_or_insert_with(load_from_disk);
             let failed = FAILED_BASE
                .lock()
                .unwrap_or_else(PoisonError::into_inner)
                .unwrap_or_default();
-            config = overlay(LauncherConfig::parse(&text), failed, config);
-            *CURRENT.lock().unwrap_or_else(PoisonError::into_inner) = Some(config);
+            config = overlay(LauncherConfig::parse(&text), failed, latest);
+            *guard = Some(config);
             *FAILED_BASE.lock().unwrap_or_else(PoisonError::into_inner) = None;
             UNREADABLE.store(false, std::sync::atomic::Ordering::Relaxed);
          },
