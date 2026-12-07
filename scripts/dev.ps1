@@ -223,7 +223,7 @@ if ($Pr) {
 # Desktop Phoenix: build the loader and injector, copy plugins to its home and
 # restart Discord through the injector.
 if ($Desktop) {
-   if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { throw "Desktop Phoenix is not supported on ARM64 Windows: the loader and injector are x86_64" }
+   if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -and (-not $SkipBuild -or -not $NoLaunch)) { throw "Desktop Phoenix is not supported on ARM64 Windows: the loader and injector are x86_64" }
    Push-Location $RepoRoot
    try {
       $profileName = if ($Release) { "release" } else { "dev-fast" }
