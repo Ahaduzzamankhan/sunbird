@@ -50,7 +50,6 @@ $ErrorActionPreference = "Stop"
 if ($PSBoundParameters.ContainsKey("Eval") -and [string]::IsNullOrWhiteSpace($Eval)) { throw "-Eval needs a non-empty expression" }
 if ($PSBoundParameters.ContainsKey("HotReload") -and [string]::IsNullOrWhiteSpace($HotReload)) { throw "-HotReload needs a plugin name" }
 if ($PSBoundParameters.ContainsKey("Pr") -and $Pr -le 0) { throw "-Pr needs a PR number greater than 0" }
-if (($Desktop -or $Pr) -and $env:PROCESSOR_ARCHITECTURE -eq "ARM64") { throw "Desktop Phoenix is not supported on ARM64 Windows: the loader and injector are x86_64" }
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $DiscordProcesses = @("Discord", "DiscordDevelopment", "DiscordCanary", "DiscordPTB")
 $TargetDir = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath([IO.Path]::Combine($RepoRoot, $env:CARGO_TARGET_DIR)) } elseif (Test-Path "E:\") { "E:\phoenix-build\target" } else { Join-Path $RepoRoot "target" }
@@ -201,6 +200,7 @@ if ($HotReload) {
 # plugins. Only the run for the PR's current head counts, so a push after review
 # can't swap in a binary nobody read.
 if ($Pr) {
+   if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { throw "Desktop Phoenix is not supported on ARM64 Windows: the loader and injector are x86_64" }
    $repo = "sunbird-tools/sunbird"
    $head = gh pr view $Pr --repo $repo --json headRefOid -q .headRefOid
    if (-not $head) { throw "PR $Pr not found" }
@@ -223,6 +223,7 @@ if ($Pr) {
 # Desktop Phoenix: build the loader and injector, copy plugins to its home and
 # restart Discord through the injector.
 if ($Desktop) {
+   if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { throw "Desktop Phoenix is not supported on ARM64 Windows: the loader and injector are x86_64" }
    Push-Location $RepoRoot
    try {
       $profileName = if ($Release) { "release" } else { "dev-fast" }
