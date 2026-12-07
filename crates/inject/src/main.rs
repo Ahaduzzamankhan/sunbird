@@ -640,7 +640,7 @@ mod windows {
       let cli_channel = parsed.channel;
       let env_channel = channel_var.as_deref().and_then(Channel::parse);
       let asked = cli_channel.or(env_channel);
-      let env_channel = if cli_channel.is_none() { env_channel } else { None };
+      let forward_channel = if cli_channel.is_none() { env_channel } else { None };
       if parsed.uninstall {
          uninstall(&local, &home)?;
          return Ok(());
@@ -663,7 +663,7 @@ mod windows {
       let dll = if let Some(path) = &explicit {
          path.clone()
       } else if let Some(dll) =
-         install(&local, &home, self_updated, channel(&local, asked)?, asked.is_some(), env_channel)?
+         install(&local, &home, self_updated, channel(&local, asked)?, asked.is_some(), forward_channel)?
       {
          dll
       } else {
@@ -1195,12 +1195,19 @@ mod windows {
          let _ = fs::remove_file(&fresh);
          misstep::bail!("the downloaded phoenix.dll doesn't match the one version.json lists");
       }
-      atomic_write(&stamp, b"")?;
+      let original_stamp = fs::read_to_string(&stamp).ok();
+      if let Err(err) = atomic_write(&stamp, b"") {
+         let _ = fs::remove_file(&fresh);
+         return Err(err.into());
+      }
       if let Err(install) = replace(dll, &fresh) {
          // A failed swap must not leave Sunbird without a DLL: the one moved
          // aside went back into place, and this launch carries on with it.
          let _ = fs::remove_file(&fresh);
          if dll.is_file() {
+            if let Some(original) = &original_stamp {
+               let _ = atomic_write(&stamp, original.as_bytes());
+            }
             return Ok(());
          }
          misstep::bail!("installing phoenix.dll failed: {install}");
@@ -1246,13 +1253,44 @@ mod windows {
       if deleted != 0 && deleted != 2 {
          failures.push(format!("removing its startup entry (error {deleted})"));
       }
+      let running_image = env::current_exe()
+         .is_ok_and(|me| same_file(&me, &home.join("sunbird.exe")));
+      let mut deferred_image = false;
       if let Err(err) = fs::remove_dir_all(home)
          && err.kind() != io::ErrorKind::NotFound
       {
-         failures.push(format!("deleting {} ({err})", home.display()));
+         if running_image {
+            deferred_image = true;
+            if let Ok(entries) = fs::read_dir(home) {
+               for entry in entries.flatten() {
+                  if entry.file_name() == "sunbird.exe" {
+                     continue;
+                  }
+                  let path = entry.path();
+                  let removed = if path.is_dir() {
+                     fs::remove_dir_all(&path)
+                  } else {
+                     fs::remove_file(&path)
+                  };
+                  if let Err(err) = removed && err.kind() != io::ErrorKind::NotFound {
+                     failures.push(format!("deleting {} ({err})", path.display()));
+                  }
+               }
+            }
+         } else {
+            failures.push(format!("deleting {} ({err})", home.display()));
+         }
       }
       if failures.is_empty() {
-         alert("Sunbird is uninstalled. Discord itself was not changed.");
+         if deferred_image {
+            alert(&format!(
+               "Sunbird is uninstalled, except the launcher file currently running, which \
+                Windows keeps until it exits. Delete {} after closing Sunbird.",
+               home.display()
+            ));
+         } else {
+            alert("Sunbird is uninstalled. Discord itself was not changed.");
+         }
          Ok(())
       } else {
          misstep::bail!(

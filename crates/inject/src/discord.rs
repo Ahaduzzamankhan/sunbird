@@ -65,11 +65,11 @@ fn packaged(app: &Path) -> Option<PathBuf> {
 /// puts every file back.
 pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
    recover(app)?;
-   let interrupted = !old_files(app)?.is_empty();
    let dir = home.join("discord");
    let manual = dir.join(MANUAL);
    if manual.is_dir() {
-      if client(&manual).is_none() && !interrupted {
+      let resumed = transaction(app).as_deref() == Some(MANUAL);
+      if client(&manual).is_none() && !resumed {
          misstep::bail!(
             "Sunbird's manual Discord build in {} has no Discord executable, so it wasn't \
              installed.",
@@ -77,6 +77,7 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
          );
       }
       let old = client(app);
+      mark(app, MANUAL)?;
       swap(&manual, app)?;
       if let Some(old) = old
          && client(app).is_some_and(|new| new != old)
@@ -86,10 +87,12 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
       let _ = fs::remove_dir_all(&manual);
       let _ = fs::remove_file(dir.join(MANUAL_LABEL));
       cleanup_old(app);
+      unmark(app);
       return Ok(());
    }
    let Ok(entries) = fs::read_dir(&dir) else {
       cleanup_old(app);
+      unmark(app);
       return Ok(());
    };
    // Unpacking writes `<version>.partial`, which doesn't parse.
@@ -100,14 +103,21 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
       .max_by(|a, b| a.0.cmp(&b.0));
    let Some((version, staged)) = newest else {
       cleanup_old(app);
+      unmark(app);
       return Ok(());
    };
+   let identity = staged
+      .file_name()
+      .and_then(|name| name.to_str())
+      .unwrap_or_default()
+      .to_owned();
+   let resumed = transaction(app).as_deref() == Some(identity.as_str());
    let old = client(app);
    let have = old.as_ref().and_then(|exe| installed(exe));
-   // An unreadable version could be a newer Discord, so it is never replaced,
-   // unless a swap stopped partway through: its backups prove the staged
-   // build is a resumed transaction, not a downgrade.
-   if interrupted || old.is_none() || have.as_ref().is_some_and(|have| have < &version) {
+   // An unreadable or older version could be a newer Discord, so it is never
+   // replaced, unless the transaction marker names this staged build.
+   if resumed || old.is_none() || have.as_ref().is_some_and(|have| have < &version) {
+      mark(app, &identity)?;
       swap(&staged, app)?;
       // A renamed executable leaves the old one, which nothing updates.
       if let Some(old) = old
@@ -117,6 +127,7 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
       }
       let _ = fs::remove_dir_all(&staged);
       cleanup_old(app);
+      unmark(app);
       return Ok(());
    }
    if have.is_none() {
@@ -129,10 +140,32 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
    }
    let _ = fs::remove_dir_all(&staged);
    cleanup_old(app);
+   unmark(app);
    Ok(())
 }
 
+const TRANSACTION: &str = ".sunbird-transaction";
+
+fn transaction(app: &Path) -> Option<String> {
+   fs::read_to_string(app.join(TRANSACTION))
+      .ok()
+      .map(|text| text.trim().to_owned())
+}
+
+fn mark(app: &Path, identity: &str) -> misstep::Result<()> {
+   fs::create_dir_all(app)?;
+   fs::write(app.join(TRANSACTION), identity)?;
+   Ok(())
+}
+
+fn unmark(app: &Path) {
+   let _ = fs::remove_file(app.join(TRANSACTION));
+}
+
 fn old_files(app: &Path) -> io::Result<Vec<(PathBuf, PathBuf)>> {
+   if !app.is_dir() {
+      return Ok(Vec::new());
+   }
    let mut files = Vec::new();
    walk(app, Path::new(""), &mut files)?;
    let mut backups = Vec::new();
@@ -464,6 +497,7 @@ mod tests {
       fs::create_dir_all(&app).unwrap();
       fs::write(app.join("Discord.exe"), "new").unwrap();
       fs::write(app.join("Discord.exe.sunbird-old"), "old").unwrap();
+      fs::write(app.join(TRANSACTION), MANUAL).unwrap();
       fs::write(manual.join("a.dll"), "dll").unwrap();
       apply(&home, &app).unwrap();
       assert_eq!(fs::read_to_string(app.join("Discord.exe")).unwrap(), "new");
@@ -489,11 +523,34 @@ mod tests {
          .join("kernel32.dll");
       fs::copy(&stand_in, app.join("Discord.exe")).unwrap();
       fs::write(app.join("Discord.exe.sunbird-old"), "old").unwrap();
+      fs::write(app.join(TRANSACTION), "1.0.0.0").unwrap();
       fs::copy(&stand_in, staged.join("DiscordDevelopment.exe")).unwrap();
       fs::write(staged.join("a.dll"), "dll").unwrap();
       apply(&home, &app).unwrap();
       assert_eq!(fs::read_to_string(app.join("a.dll")).unwrap(), "dll");
       assert!(!app.join("Discord.exe.sunbird-old").exists());
+      assert!(!staged.exists());
+      fs::remove_dir_all(root).unwrap();
+   }
+
+   #[test]
+   fn leftover_backup_does_not_bypass_the_downgrade_guard() {
+      let root = std::env::temp_dir().join(format!("sunbird-downgrade-{}", std::process::id()));
+      let (home, app) = (root.join("home"), root.join("app"));
+      let staged = home.join("discord").join("1.0.0.0");
+      fs::create_dir_all(&staged).unwrap();
+      fs::create_dir_all(&app).unwrap();
+      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+         .join("System32")
+         .join("kernel32.dll");
+      fs::copy(&stand_in, app.join("Discord.exe")).unwrap();
+      fs::write(app.join("Discord.exe.sunbird-old"), "old").unwrap();
+      fs::write(app.join(TRANSACTION), "9.9.9.9").unwrap();
+      fs::write(staged.join("a.dll"), "dll").unwrap();
+      apply(&home, &app).unwrap();
+      assert!(!app.join("a.dll").exists());
+      assert!(!app.join("Discord.exe.sunbird-old").exists());
+      assert!(!app.join(TRANSACTION).exists());
       assert!(!staged.exists());
       fs::remove_dir_all(root).unwrap();
    }
