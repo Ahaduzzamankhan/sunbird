@@ -65,10 +65,11 @@ fn packaged(app: &Path) -> Option<PathBuf> {
 /// puts every file back.
 pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
    recover(app)?;
+   let interrupted = !old_files(app)?.is_empty();
    let dir = home.join("discord");
    let manual = dir.join(MANUAL);
    if manual.is_dir() {
-      if client(&manual).is_none() {
+      if client(&manual).is_none() && !interrupted {
          misstep::bail!(
             "Sunbird's manual Discord build in {} has no Discord executable, so it wasn't \
              installed.",
@@ -103,8 +104,10 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
    };
    let old = client(app);
    let have = old.as_ref().and_then(|exe| installed(exe));
-   // An unreadable version could be a newer Discord, so it is never replaced.
-   if old.is_none() || have.as_ref().is_some_and(|have| have < &version) {
+   // An unreadable version could be a newer Discord, so it is never replaced,
+   // unless a swap stopped partway through: its backups prove the staged
+   // build is a resumed transaction, not a downgrade.
+   if interrupted || old.is_none() || have.as_ref().is_some_and(|have| have < &version) {
       swap(&staged, app)?;
       // A renamed executable leaves the old one, which nothing updates.
       if let Some(old) = old
@@ -449,6 +452,49 @@ mod tests {
       apply(&home, &app).unwrap();
       assert_eq!(fs::read_to_string(app.join("Discord.exe")).unwrap(), "new");
       assert!(!app.join("Discord.exe.sunbird-old").exists());
+      fs::remove_dir_all(root).unwrap();
+   }
+
+   #[test]
+   fn interrupted_manual_install_resumes_remaining_files() {
+      let root = std::env::temp_dir().join(format!("sunbird-manual-resume-{}", std::process::id()));
+      let (home, app) = (root.join("home"), root.join("app"));
+      let manual = home.join("discord").join(MANUAL);
+      fs::create_dir_all(&manual).unwrap();
+      fs::create_dir_all(&app).unwrap();
+      fs::write(app.join("Discord.exe"), "new").unwrap();
+      fs::write(app.join("Discord.exe.sunbird-old"), "old").unwrap();
+      fs::write(manual.join("a.dll"), "dll").unwrap();
+      apply(&home, &app).unwrap();
+      assert_eq!(fs::read_to_string(app.join("Discord.exe")).unwrap(), "new");
+      assert_eq!(fs::read_to_string(app.join("a.dll")).unwrap(), "dll");
+      assert!(!app.join("Discord.exe.sunbird-old").exists());
+      assert!(!manual.exists());
+      fs::create_dir_all(&manual).unwrap();
+      fs::write(manual.join("b.dll"), "dll").unwrap();
+      assert!(apply(&home, &app).is_err());
+      assert!(manual.join("b.dll").exists());
+      fs::remove_dir_all(root).unwrap();
+   }
+
+   #[test]
+   fn interrupted_pinned_install_resumes_despite_version_match() {
+      let root = std::env::temp_dir().join(format!("sunbird-pinned-resume-{}", std::process::id()));
+      let (home, app) = (root.join("home"), root.join("app"));
+      let staged = home.join("discord").join("1.0.0.0");
+      fs::create_dir_all(&staged).unwrap();
+      fs::create_dir_all(&app).unwrap();
+      let stand_in = PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+         .join("System32")
+         .join("kernel32.dll");
+      fs::copy(&stand_in, app.join("Discord.exe")).unwrap();
+      fs::write(app.join("Discord.exe.sunbird-old"), "old").unwrap();
+      fs::copy(&stand_in, staged.join("DiscordDevelopment.exe")).unwrap();
+      fs::write(staged.join("a.dll"), "dll").unwrap();
+      apply(&home, &app).unwrap();
+      assert_eq!(fs::read_to_string(app.join("a.dll")).unwrap(), "dll");
+      assert!(!app.join("Discord.exe.sunbird-old").exists());
+      assert!(!staged.exists());
       fs::remove_dir_all(root).unwrap();
    }
 }

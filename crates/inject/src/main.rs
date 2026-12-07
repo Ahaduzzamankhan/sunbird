@@ -130,6 +130,7 @@ mod windows {
       fn QueueUserAPC(function: *mut c_void, thread: Handle, data: usize) -> u32;
       fn ResumeThread(thread: Handle) -> u32;
       fn CreateMutexW(attributes: *const c_void, initial_owner: i32, name: *const u16) -> Handle;
+      fn ReleaseMutex(mutex: Handle) -> i32;
       fn TerminateProcess(process: Handle, code: u32) -> i32;
       fn CloseHandle(handle: Handle) -> i32;
       fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
@@ -352,6 +353,8 @@ mod windows {
 
    impl Drop for InstanceGuard {
       fn drop(&mut self) {
+         // SAFETY: a live mutex handle this guard owns and holds.
+         unsafe { ReleaseMutex(self.0) };
          // SAFETY: a live mutex handle this guard owns.
          unsafe { CloseHandle(self.0) };
       }
@@ -550,7 +553,6 @@ mod windows {
             && Path::new(&arg)
                .extension()
                .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
-            && Path::new(&arg).is_file()
          {
             parsed.dll = Some(PathBuf::from(arg));
             continue;
@@ -635,9 +637,10 @@ mod windows {
       if let Some(pid) = parsed.wait_pid {
          wait_for_exit(pid, Duration::from_secs(15))?;
       }
-      let asked = parsed
-         .channel
-         .or_else(|| channel_var.as_deref().and_then(Channel::parse));
+      let cli_channel = parsed.channel;
+      let env_channel = channel_var.as_deref().and_then(Channel::parse);
+      let asked = cli_channel.or(env_channel);
+      let env_channel = if cli_channel.is_none() { env_channel } else { None };
       if parsed.uninstall {
          uninstall(&local, &home)?;
          return Ok(());
@@ -660,7 +663,7 @@ mod windows {
       let dll = if let Some(path) = &explicit {
          path.clone()
       } else if let Some(dll) =
-         install(&local, &home, self_updated, channel(&local, asked)?, asked.is_some())?
+         install(&local, &home, self_updated, channel(&local, asked)?, asked.is_some(), env_channel)?
       {
          dll
       } else {
@@ -717,7 +720,11 @@ mod windows {
          for &(process, _) in &open {
             // SAFETY: opened with TERMINATE by `running`.
             if unsafe { TerminateProcess(process, 0) } == 0 {
-               failure.get_or_insert_with(io::Error::last_os_error);
+               let err = io::Error::last_os_error();
+               // SAFETY: opened with SYNCHRONIZE by `running`.
+               if unsafe { WaitForSingleObject(process, 0) } != 0 {
+                  failure.get_or_insert(err);
+               }
             }
          }
       }
@@ -888,6 +895,7 @@ mod windows {
       self_updated: bool,
       channel: Channel,
       explicit_channel: bool,
+      env_channel: Option<Channel>,
    ) -> misstep::Result<Option<PathBuf>> {
       fs::create_dir_all(home)?;
       let launcher = home.join("sunbird.exe");
@@ -941,8 +949,8 @@ mod windows {
       let dll = home.join("phoenix.dll");
       let auto = auto_update(local);
       let installed = fs::read_to_string(home.join("version.txt")).unwrap_or_default();
-      let switching = !installed.trim().is_empty()
-         && Channel::of_version(installed.trim()) != Some(channel);
+      let switching = Channel::of_version(installed.trim())
+         .map_or(explicit_channel, |installed_channel| installed_channel != channel);
       // A missing DLL is always downloaded, whatever the setting says.
       if dll.is_file() && !auto && !switching {
          return Ok(Some(dll));
@@ -956,7 +964,7 @@ mod windows {
          if auto
             && !self_updated
             && let Some(expected) = scoped_crc(&manifest, "launcher_crcs", LAUNCHER_ASSET)
-            && self_update(&site, &launcher, expected).unwrap_or(false)
+            && self_update(&site, &launcher, expected, env_channel).unwrap_or(false)
          {
             return Ok(false);
          }
@@ -985,7 +993,7 @@ mod windows {
 
    /// Replaces `launcher` with the site's when its CRC-32 is not `expected`,
    /// and starts the new one with this one's arguments. True once it runs.
-   fn self_update(site: &str, launcher: &Path, expected: u32) -> misstep::Result<bool> {
+   fn self_update(site: &str, launcher: &Path, expected: u32, env_channel: Option<Channel>) -> misstep::Result<bool> {
       if crc32fast::hash(&fs::read(launcher)?) == expected {
          return Ok(false);
       }
@@ -1006,10 +1014,12 @@ mod windows {
          let _ = fs::remove_file(&fresh);
       }
       installed?;
-      Command::new(launcher)
-         .args(env::args_os().skip(1))
-         .env(SELF_UPDATED, "1")
-         .spawn()?;
+      let mut command = Command::new(launcher);
+      command.args(env::args_os().skip(1)).env(SELF_UPDATED, "1");
+      if let Some(channel) = env_channel {
+         command.env(CHANNEL_VAR, channel.name());
+      }
+      command.spawn()?;
       Ok(true)
    }
 
@@ -1022,10 +1032,15 @@ mod windows {
    /// `loader_crcs`.
    fn scoped_crc(manifest: &str, scope: &str, file: &str) -> Option<u32> {
       let scope_key = format!("\"{scope}\"");
-      let rest = manifest[manifest.find(&scope_key)? + scope_key.len()..]
-         .trim_start()
-         .strip_prefix(':')?
-         .trim_start();
+      let mut from = manifest;
+      let rest = loop {
+         let at = from.find(&scope_key)? + scope_key.len();
+         let after = from[at..].trim_start();
+         if let Some(stripped) = after.strip_prefix(':') {
+            break stripped.trim_start();
+         }
+         from = &from[at..];
+      };
       let mut depth = 0u32;
       let mut quoted = false;
       let mut escaped = false;
@@ -1180,6 +1195,7 @@ mod windows {
          let _ = fs::remove_file(&fresh);
          misstep::bail!("the downloaded phoenix.dll doesn't match the one version.json lists");
       }
+      atomic_write(&stamp, b"")?;
       if let Err(install) = replace(dll, &fresh) {
          // A failed swap must not leave Sunbird without a DLL: the one moved
          // aside went back into place, and this launch carries on with it.
@@ -1214,8 +1230,10 @@ mod windows {
    fn uninstall(local: &Path, home: &Path) -> misstep::Result<()> {
       /// `HKEY_CURRENT_USER`, a sign-extended predefined handle.
       const HKEY_CURRENT_USER: isize = 0x8000_0001_u32.cast_signed() as isize;
-      crate::shortcuts::sync(local, &home.join("sunbird.exe"), true)
-         .context("Sunbird couldn't remove its shortcuts.")?;
+      let mut failures = Vec::new();
+      if let Err(err) = crate::shortcuts::sync(local, &home.join("sunbird.exe"), true) {
+         failures.push(format!("removing its shortcuts ({err:#})"));
+      }
       // SAFETY: both strings are NUL-terminated and outlive the call. A
       // value that isn't there is not an error worth reporting.
       let deleted = unsafe {
@@ -1226,19 +1244,22 @@ mod windows {
          )
       };
       if deleted != 0 && deleted != 2 {
-         misstep::bail!("Sunbird couldn't remove its startup entry (error {deleted}).");
+         failures.push(format!("removing its startup entry (error {deleted})"));
       }
-      match fs::remove_dir_all(home) {
-         Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            misstep::bail!(
-               "Sunbird removed its shortcuts, but {} could not be deleted ({err}). Quit \
-                Discord and delete it.",
-               home.display()
-            );
-         },
-         _ => alert("Sunbird is uninstalled. Discord itself was not changed."),
+      if let Err(err) = fs::remove_dir_all(home)
+         && err.kind() != io::ErrorKind::NotFound
+      {
+         failures.push(format!("deleting {} ({err})", home.display()));
       }
-      Ok(())
+      if failures.is_empty() {
+         alert("Sunbird is uninstalled. Discord itself was not changed.");
+         Ok(())
+      } else {
+         misstep::bail!(
+            "Sunbird couldn't finish uninstalling: {}. Quit Discord and open Sunbird again.",
+            failures.join("; ")
+         );
+      }
    }
 
    #[cfg(test)]
@@ -1424,8 +1445,8 @@ mod windows {
          assert!(given.no_runtime);
          let missing = dll.with_file_name(format!("sunbird-missing-{}.dll", std::process::id()));
          let given = parse(&[missing.to_str().unwrap()]).unwrap();
-         assert_eq!(given.dll, None);
-         assert_eq!(given.discord.len(), 1);
+         assert_eq!(given.dll, Some(missing));
+         assert_eq!(given.discord.len(), 0);
          std::fs::remove_file(&dll).unwrap();
       }
 
