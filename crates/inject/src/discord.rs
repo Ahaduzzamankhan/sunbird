@@ -68,7 +68,7 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
    let dir = home.join("discord");
    let manual = dir.join(MANUAL);
    if manual.is_dir() {
-      let resumed = transaction(app).as_deref() == Some(MANUAL);
+      let resumed = transaction(app)?.as_deref() == Some(MANUAL);
       if client(&manual).is_none() && !resumed {
          misstep::bail!(
             "Sunbird's manual Discord build in {} has no Discord executable, so it wasn't \
@@ -77,7 +77,9 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
          );
       }
       let old = client(app);
-      mark(app, MANUAL)?;
+      if !resumed {
+         mark(app, MANUAL)?;
+      }
       swap(&manual, app)?;
       if let Some(old) = old
          && client(app).is_some_and(|new| new != old)
@@ -111,13 +113,15 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
       .and_then(|name| name.to_str())
       .unwrap_or_default()
       .to_owned();
-   let resumed = transaction(app).as_deref() == Some(identity.as_str());
+   let resumed = transaction(app)?.as_deref() == Some(identity.as_str());
    let old = client(app);
    let have = old.as_ref().and_then(|exe| installed(exe));
    // An unreadable or older version could be a newer Discord, so it is never
    // replaced, unless the transaction marker names this staged build.
    if resumed || old.is_none() || have.as_ref().is_some_and(|have| have < &version) {
-      mark(app, &identity)?;
+      if !resumed {
+         mark(app, &identity)?;
+      }
       swap(&staged, app)?;
       // A renamed executable leaves the old one, which nothing updates.
       if let Some(old) = old
@@ -146,10 +150,12 @@ pub fn apply(home: &Path, app: &Path) -> misstep::Result<()> {
 
 const TRANSACTION: &str = ".sunbird-transaction";
 
-fn transaction(app: &Path) -> Option<String> {
-   fs::read_to_string(app.join(TRANSACTION))
-      .ok()
-      .map(|text| text.trim().to_owned())
+fn transaction(app: &Path) -> io::Result<Option<String>> {
+   match fs::read_to_string(app.join(TRANSACTION)) {
+      Ok(text) => Ok(Some(text.trim().to_owned())),
+      Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+      Err(err) => Err(err),
+   }
 }
 
 fn mark(app: &Path, identity: &str) -> misstep::Result<()> {

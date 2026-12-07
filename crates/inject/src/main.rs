@@ -1261,21 +1261,34 @@ mod windows {
       {
          if running_image {
             deferred_image = true;
-            if let Ok(entries) = fs::read_dir(home) {
-               for entry in entries.flatten() {
-                  if entry.file_name() == "sunbird.exe" {
-                     continue;
+            match fs::read_dir(home) {
+               Ok(entries) => {
+                  for entry in entries {
+                     match entry {
+                        Ok(entry) => {
+                           if entry.file_name() == "sunbird.exe" {
+                              continue;
+                           }
+                           let path = entry.path();
+                           let removed = if path.is_dir() {
+                              fs::remove_dir_all(&path)
+                           } else {
+                              fs::remove_file(&path)
+                           };
+                           if let Err(err) = removed && err.kind() != io::ErrorKind::NotFound {
+                              failures.push(format!("deleting {} ({err})", path.display()));
+                           }
+                        },
+                        Err(err) => {
+                           failures.push(format!("listing {} ({err})", home.display()));
+                        },
+                     }
                   }
-                  let path = entry.path();
-                  let removed = if path.is_dir() {
-                     fs::remove_dir_all(&path)
-                  } else {
-                     fs::remove_file(&path)
-                  };
-                  if let Err(err) = removed && err.kind() != io::ErrorKind::NotFound {
-                     failures.push(format!("deleting {} ({err})", path.display()));
-                  }
-               }
+               },
+               Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                  failures.push(format!("listing {} ({err})", home.display()));
+               },
+               Err(_) => {},
             }
          } else {
             failures.push(format!("deleting {} ({err})", home.display()));
